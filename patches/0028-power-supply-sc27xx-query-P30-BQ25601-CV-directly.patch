@@ -1,5 +1,5 @@
 From 06a306cd313bb59ad447f1f79831065cbd9e905b Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 12:09:50 +0800
 Subject: [PATCH 28/61] power: supply: sc27xx: query P30 BQ25601 CV directly
 

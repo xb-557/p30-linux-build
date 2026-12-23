@@ -1,5 +1,5 @@
 From bb76d38dbcd6af2bab2236adae536f1abb5faefe Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 19:17:16 +0800
 Subject: [PATCH 50/61] power: supply: bq256xx & sc27xx: expose standard
  charge_behaviour inhibit-charge for P30 bypass

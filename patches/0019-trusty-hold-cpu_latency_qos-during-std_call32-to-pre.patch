@@ -1,5 +1,5 @@
 From 5115e91927f61fd727d95b39e325b6be5dc9914e Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 22:48:49 +0800
 Subject: [PATCH 19/61] trusty: hold cpu_latency_qos during std_call32 to
  prevent CNTPS timer loss

@@ -1,5 +1,5 @@
 From 928869d225db02f50c36679253819537f422c1d6 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 15:30:52 +0800
 Subject: [PATCH 38/61] wifi: sc23xx: validate event lengths and diagnose AP
  event drops

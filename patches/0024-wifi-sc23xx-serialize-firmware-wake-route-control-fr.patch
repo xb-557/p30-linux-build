@@ -1,5 +1,5 @@
 From 8ad239d7ee03259940735f9a16095e3795dde01e Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 11:44:09 +0800
 Subject: [PATCH 24/61] wifi: sc23xx: serialize firmware wake, route control
  frames and retire BA queues

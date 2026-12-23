@@ -1,5 +1,5 @@
 From a698801db349c8d5c6ce9fbb9f62ec691dd6164a Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Tue, 22 Dec 2026 19:11:55 +0800
 Subject: [PATCH 59/61] arm64: configs: p30: build CONFIG_FUSE_FS into kernel
  and drop unused Intel NICs

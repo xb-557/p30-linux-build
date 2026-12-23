@@ -1,5 +1,5 @@
 From af75cda490cd028cb0ec31959be152afc70dedda Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 12:06:19 +0800
 Subject: [PATCH 27/61] power: supply: sc27xx: report P30 charger CV from the
  supplier

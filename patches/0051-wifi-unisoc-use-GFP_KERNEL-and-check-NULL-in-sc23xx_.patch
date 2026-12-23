@@ -1,5 +1,5 @@
 From 1b0a6d36859904d6aed94b5a4f96259d57a348fc Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 20:08:32 +0800
 Subject: [PATCH 51/61] wifi: unisoc: use GFP_KERNEL and check NULL in
  sc23xx_alloc_rx_buf

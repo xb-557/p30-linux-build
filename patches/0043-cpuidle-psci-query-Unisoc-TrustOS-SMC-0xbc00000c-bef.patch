@@ -1,5 +1,5 @@
 From 47bb237166d7abe83f5a10df4de9de00267f1dd4 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 17:19:37 +0800
 Subject: [PATCH 43/61] cpuidle: psci: query Unisoc TrustOS SMC 0xbc00000c
  before deep idle on P30

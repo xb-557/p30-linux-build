@@ -1,5 +1,5 @@
 From a18d8f1cf8193a139ab6f0fec16a0848bb40c808 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 17:21:13 +0800
 Subject: [PATCH 45/61] Bluetooth: btsprdsipc: add bdaddr override param; wifi:
  sc23xx: skip empty AP IEs

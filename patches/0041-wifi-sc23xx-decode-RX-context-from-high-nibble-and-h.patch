@@ -1,5 +1,5 @@
 From 7b19ed5da24496b060a5a0e300901ba0ed51d948 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 15:56:22 +0800
 Subject: [PATCH 41/61] wifi: sc23xx: decode RX context from high nibble and
  handle short AP leave events

@@ -1,5 +1,5 @@
 From f233e8e1d4f4a30e607ede130393cc0ff33ab308 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 15:03:11 +0800
 Subject: [PATCH 37/61] mmc: sdhci-sprd: capture PHY and queue state in host
  error dumps

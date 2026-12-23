@@ -1,5 +1,5 @@
 From db792f4d04ebc04b5304268032ee49a9f4f18f7e Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 21:25:43 +0800
 Subject: [PATCH 16/61] misc/vsp & drm/sprd: reset VSP on abnormal release and
  harden DPU evt_stop

@@ -1,5 +1,5 @@
 From b461d1c9e9be1eb70795854ecc51f1833777fb92 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 21:28:49 +0800
 Subject: [PATCH 53/61] arm64: configs: p30: omit e1000e to fit boot image with
  Landlock

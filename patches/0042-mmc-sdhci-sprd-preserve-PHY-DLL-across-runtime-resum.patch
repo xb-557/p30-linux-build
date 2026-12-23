@@ -1,5 +1,5 @@
 From f5de6dd1cb9773a2aca1f7332d47d61449ca473f Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 17:19:37 +0800
 Subject: [PATCH 42/61] mmc: sdhci-sprd: preserve PHY DLL across runtime
  resume, fix tuning and lock Auto-CMD23

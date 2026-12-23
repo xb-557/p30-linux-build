@@ -1,5 +1,5 @@
 From 901fd7c220a429e74ae52b29633667645948214d Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 12:34:52 +0800
 Subject: [PATCH 31/61] wifi: sc23xx: drain P30 scan events instead of
  unsupported firmware abort

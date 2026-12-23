@@ -1,5 +1,5 @@
 From bdbbc85955fc5a3b374af7206ebab12c44e3da05 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 14:28:16 +0800
 Subject: [PATCH 35/61] usb: musb: sprd_dma: reset DMA channel on abort for
  post-suspend ACM recovery

@@ -1,5 +1,5 @@
 From 9ff7c630384b7bcce419c55bc542cb0738c41350 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 21:09:59 +0800
 Subject: [PATCH 04/61] p30: 0003-gpu-panfrost-and-cpufreq-shared-rail
 

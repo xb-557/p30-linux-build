@@ -1,5 +1,5 @@
 From bdb67ef27958fb14336aa1e5103df34e4fa2bf49 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 12:06:19 +0800
 Subject: [PATCH 26/61] wifi: sc23xx: arm the BA timer on gaps and advance past
  released frames

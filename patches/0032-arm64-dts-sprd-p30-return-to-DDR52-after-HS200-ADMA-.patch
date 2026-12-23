@@ -1,5 +1,5 @@
 From 9396a58440d8c3ad24c961df00d0c7debeba32f3 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Mon, 21 Dec 2026 13:02:33 +0800
 Subject: [PATCH 32/61] arm64: dts: sprd: p30: return to DDR52 after HS200 ADMA
  error

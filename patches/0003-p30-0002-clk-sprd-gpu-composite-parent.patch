@@ -1,5 +1,5 @@
 From 26a9a2d2c2c4ad668e33856590f44871acae123f Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 21:09:58 +0800
 Subject: [PATCH 03/61] p30: 0002-clk-sprd-gpu-composite-parent
 

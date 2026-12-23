@@ -1,5 +1,5 @@
 From 1c6303601d8f9d6edff05a76208e398ccc1980a6 Mon Sep 17 00:00:00 2001
-From: DeepSeek <noreply@deepseek.com>
+From: Codex <codex@localhost>
 Date: Sun, 20 Dec 2026 21:09:58 +0800
 Subject: [PATCH 02/61] p30: 0001-arch-early-boot-and-watchdog
 
