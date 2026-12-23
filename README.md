@@ -2,7 +2,7 @@
 
 Mainline Linux kernel port for the **Teclast P30 (P5Y6 / Unisoc UMS9230 / T606)** tablet, based on the `ums9230-mainline` Linux `7.1.0-rc1` tree.
 
-This repository is the standalone, reviewable form of the kernel changes. It is laid out to become a GitHub kernel fork (in the style of `linux-perpetua` / `sm8550-mainline`) once applied onto a full upstream/community Git base.
+This repository is the standalone, reviewable form of the kernel changes (61 patches). The assembled full source tree is published separately as the `linux-full` repository (sibling `teclast-p30-mainline/linux`), which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
 
 ## Contents
 
@@ -17,7 +17,7 @@ This repository is the standalone, reviewable form of the kernel changes. It is 
 `base.rev` records the port's reference baseline (`ums9230-mainline` Linux `7.1.0-rc1`) and the final tree after the 61 patches. The original build repository used a squashed baseline commit; for publishing as a kernel fork, apply the series onto the real upstream/community base with its full history:
 
 ```bash
-git clone https://codeberg.org/ums9230-mainline/linux linux-p30
+git clone --branch ums9230 https://codeberg.org/ums9230-mainline/linux linux-p30
 cd linux-p30
 git checkout -b p30/v7.1 <base commit/tag matching 7.1.0-rc1>
 
