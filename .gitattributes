@@ -1,0 +1,6 @@
+# Keep repository content LF so kernel patches apply with `git am` / `patch`.
+* text=auto eol=lf
+*.patch text eol=lf
+*.diff text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
