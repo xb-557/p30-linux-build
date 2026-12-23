@@ -22,7 +22,7 @@ cd linux-p30
 git checkout -b p30/v7.1 <base commit/tag matching 7.1.0-rc1>
 
 # Apply the series
-while read -r p; do git am "../../linux-build/patches/$p"; done < "../../linux-build/patches/series"
+while read -r p; do git am "../../p30-linux-build/patches/$p"; done < "../../p30-linux-build/patches/series"
 ```
 
 The exported patches in `patches/` were generated from the verified build tree; if your base has small differences, use `git am -3` or rebase the individual patches.
@@ -53,22 +53,22 @@ The final `p30.dtb` and `Image` are written under `arch/arm64/boot/` in the buil
 
 ## Hardware support
 
-| Subsystem | Status | Notes |
-|---|---|---|
-| CPU / SMP | Working | 8 cores online; cpufreq/shared-rail policy still being refined |
-| GPU | Working | Mali-G57 MC1 via Panfrost, devfreq + thermal; PanVK is experimental |
-| Display | Working | MIPI DSI panel P5Y6 (800x1280@60), DPU, PWM backlight + DPMS sleep |
-| Touch | Working | Silead touchscreen, multi-touch, rotation mapping |
-| Storage | Working | eMMC HS200 with barriered SDHCI-SPRD ADMA2; F2FS/ext4/Btrfs root |
-| Wi-Fi | Working | SC23xx over SPRD SIPC; 5 GHz STA + AP/hotspot; power-save disabled by default |
-| Bluetooth | Working | `btsprdsipc` over SIPC; A2DP source, HID keyboard/mouse |
-| Audio | Working | UMS9230 sound card, ALSA UCM2, PipeWire/WirePlumber, jack detect |
-| Cameras | Working (basic) | OV5675 rear / OV02A10 front via libcamera simple pipeline + WirePlumber; image quality and photo saving still need work |
-| Video decode | Working | VSP IP20 + IOMMU + `system-uncached` DMA heap; user-space VA-API driver in `libva-sprd-vsp` |
-| USB | Working | MUSB role switch, OTG, USB ACM serial console |
-| Charger / battery | Working | sc27xx fuel gauge + BQ25601 charger, bypass/conservation charge control |
-| Suspend | Working | s2idle with PMIC watchdog pause + USB recovery; CPU7 idle workaround for >300 s suspend |
-| RTC / sensors | Partial | RTC works; sensors over PMSYS/SIPC still being brought up |
+| Subsystem         | Status          | Notes                                                                                                                   |
+| ----------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| CPU / SMP         | Working         | 8 cores online; cpufreq/shared-rail policy still being refined                                                          |
+| GPU               | Working         | Mali-G57 MC1 via Panfrost, devfreq + thermal; PanVK is experimental                                                     |
+| Display           | Working         | MIPI DSI panel P5Y6 (800x1280@60), DPU, PWM backlight + DPMS sleep                                                      |
+| Touch             | Working         | Silead touchscreen, multi-touch, rotation mapping                                                                       |
+| Storage           | Working         | eMMC HS200 with barriered SDHCI-SPRD ADMA2; F2FS/ext4/Btrfs root                                                        |
+| Wi-Fi             | Working         | SC23xx over SPRD SIPC; 5 GHz STA + AP/hotspot; power-save disabled by default                                           |
+| Bluetooth         | Working         | `btsprdsipc` over SIPC; A2DP source, HID keyboard/mouse                                                                 |
+| Audio             | Working         | UMS9230 sound card, ALSA UCM2, PipeWire/WirePlumber, jack detect                                                        |
+| Cameras           | Working (basic) | OV5675 rear / OV02A10 front via libcamera simple pipeline + WirePlumber; image quality and photo saving still need work |
+| Video decode      | Working         | VSP IP20 + IOMMU + `system-uncached` DMA heap; user-space VA-API driver in `p30-libva-sprd-vsp`                         |
+| USB               | Working         | MUSB role switch, OTG, USB ACM serial console                                                                           |
+| Charger / battery | Working         | sc27xx fuel gauge + BQ25601 charger, bypass/conservation charge control                                                 |
+| Suspend           | Working         | s2idle with PMIC watchdog pause + USB recovery; CPU7 idle workaround for >300 s suspend                                 |
+| RTC / sensors     | Partial         | RTC works; sensors over PMSYS/SIPC still being brought up                                                               |
 
 Known issues and pending work: occasional DRM vblank timeout, camera tuning/photo saving, PanVK stability, CPU7 deep-idle workaround, and hardware-specific calibration data that must stay on-device.
 
@@ -95,5 +95,5 @@ The Linux kernel and these changes are provided under **GPL-2.0 WITH Linux-sysca
 
 ## Related repositories
 
-- `https://github.com/teclast-p30-mainline/p30-mainline` — device support, recipes, build/flash scripts, docs
-- `https://github.com/teclast-p30-mainline/libva-sprd-vsp` — standalone MIT VA-API driver for VSP IP20
+- `p30-mainline` — device support, recipes, build/flash scripts, docs
+- `p30-libva-sprd-vsp` — standalone MIT VA-API driver for VSP IP20
