@@ -1,0 +1,49 @@
+From f7be5d55a1b24dc0131a1872bc308d62335950e1 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 19:11:54 +0800
+Subject: [PATCH 56/61] drm/sprd: keep DPU stopped across DPMS re-enable until
+ DSI bridge runs
+
+On DPMS off->on, drm_atomic_helper_commit_modeset_enables() runs
+sprd_crtc_atomic_enable() and commit_planes() before
+sprd_dsi_bridge_enable() calls sprd_dpu_run(). Unconditionally clearing
+ctx->stopped in sprd_dpu_init() caused sprd_dpu_flip() to trigger
+BIT_DPU_REG_UPDATE and time out waiting for update_done while DPU was
+still stopped. Limit ctx->stopped = false to the initial LK boot handoff.
+---
+ drivers/gpu/drm/sprd/sprd_dpu.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
+index d0199218d..99f9705d4 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.c
++++ b/drivers/gpu/drm/sprd/sprd_dpu.c
+@@ -454,8 +454,23 @@ static void sprd_dpu_init(struct sprd_dpu *dpu)
+ 
+ 	p30_dpu_irq_update(ctx, ~0U, int_mask);
+ 
+-	/* Keep video scanout alive through the first commit. */
+-	ctx->stopped = false;
++	/*
++	 * Preserve active LK scanout only on the initial boot handoff.
++	 * On subsequent DPMS off->on cycles, DPU remains stopped until
++	 * sprd_dsi_bridge_enable() calls sprd_dpu_run(), so keeping
++	 * ctx->stopped = true prevents sprd_dpu_flip() from timing out
++	 * on BIT_DPU_REG_UPDATE before BIT_DPU_RUN is asserted.
++	 */
++	{
++		static bool p30_dpu_boot_handoff = true;
++
++		if (p30_dpu_boot_handoff) {
++			p30_dpu_boot_handoff = false;
++			ctx->stopped = false;
++		} else {
++			ctx->stopped = true;
++		}
++	}
+ }
+ 
+ static void sprd_dpu_fini(struct sprd_dpu *dpu)
+-- 
+2.56.0
+

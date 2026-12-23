@@ -1,0 +1,30 @@
+From ae857deab7e769c3036589930a160526cb6a36f0 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 18:01:38 +0800
+Subject: [PATCH 49/61] arm64: dts: sprd: p30: enable HS200 with barriered
+ sdhci-sprd ADMA2 fix
+
+---
+ arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+index 436400b98..72439477e 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+@@ -342,10 +342,9 @@ &usb {
+ &sdio3 {
+ 	vmmc-supply = <&reg_emmc>;
+ 	bus-width = <8>;
+-	/* Keep safe DDR52 until HS200 concurrent-write silent block-offset
+-	 * corruption (+8 KiB inode block shift) is root-caused off-rootfs. */
+-	max-frequency = <52000000>;
++	max-frequency = <200000000>;
+ 	mmc-ddr-1_8v;
++	mmc-hs200-1_8v;
+ 	cap-mmc-hw-reset;
+ 	non-removable;
+ 	no-sd;
+-- 
+2.56.0
+

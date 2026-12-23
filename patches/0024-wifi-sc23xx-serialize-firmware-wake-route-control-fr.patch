@@ -1,0 +1,788 @@
+From 8ad239d7ee03259940735f9a16095e3795dde01e Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 11:44:09 +0800
+Subject: [PATCH 24/61] wifi: sc23xx: serialize firmware wake, route control
+ frames and retire BA queues
+
+---
+ drivers/net/wireless/unisoc/cmd.c     |  95 ++++++++---
+ drivers/net/wireless/unisoc/cmd.h     |   2 +
+ drivers/net/wireless/unisoc/main.c    |  30 ++--
+ drivers/net/wireless/unisoc/reorder.c |  73 +++++++-
+ drivers/net/wireless/unisoc/sc23xx.h  |   2 +
+ drivers/net/wireless/unisoc/sipc.c    |  20 ++-
+ drivers/net/wireless/unisoc/txrx.c    | 230 ++++++++++++++++++++++----
+ drivers/net/wireless/unisoc/txrx.h    |   5 +
+ drivers/net/wireless/unisoc/vif.c     |   4 +
+ 9 files changed, 375 insertions(+), 86 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 9b048b9be..8ec613743 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -116,15 +116,24 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 	hdr = (void *)skb->data;
+ 	wiphy_dbg(sdev->wiphy, "command %d\n", hdr->cmd);
+ 
++	/* Serialize wake and submission with the firmware sleep ACK. */
+ 	if (hdr->cmd != CMD_POWER_SAVE) {
+ 		mutex_lock(&sdev->pwr_state_lock);
+-		if (sdev->pwr_state == SC23XX_PWR_SUSPENDED && !sc23xx_wakeup_fw(sdev))
++		if (sdev->pwr_state == SC23XX_PWR_SUSPENDED) {
++			ret = sc23xx_wakeup_fw(sdev);
++			if (ret) {
++				mutex_unlock(&sdev->pwr_state_lock);
++				dev_kfree_skb(skb);
++				return ret;
++			}
+ 			sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++		}
++		mutex_lock(&sdev->cmd_lock);
+ 		mutex_unlock(&sdev->pwr_state_lock);
++	} else {
++		mutex_lock(&sdev->cmd_lock);
+ 	}
+ 
+-	mutex_lock(&sdev->cmd_lock);
+-
+ 	ret = sc23xx_tx_cmd(sdev, skb);
+ 	if (ret)
+ 		goto out;
+@@ -367,6 +376,8 @@ int sc23xx_cmd_disconnect(struct sc23xx_vif *vif, u16 reason_code)
+ 	struct sc23xx_req_disconnect *req;
+ 	struct sk_buff *skb;
+ 
++	flush_work(&vif->sdev->special_tx_work);
++
+ 	skb = sc23xx_cmd_alloc_skb(CMD_DISCONNECT, sizeof(*req), vif->idx);
+ 	if (!skb)
+ 		return -ENOMEM;
+@@ -383,6 +394,9 @@ int sc23xx_cmd_add_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
+ 	struct sc23xx_req_add_key *req;
+ 	struct sk_buff *skb;
+ 
++	/* Ensure queued EAPOL 4/4 via CMD_TX_DATA completes before installing PTK. */
++	flush_work(&vif->sdev->special_tx_work);
++
+ 	if (params->seq_len > sizeof(req->key_seq)) {
+ 		netdev_err(vif->wdev.netdev, "key seq_len %d too large\n",
+ 			   params->seq_len);
+@@ -423,6 +437,8 @@ int sc23xx_cmd_del_key(struct sc23xx_vif *vif, u8 key_index, bool pairwise,
+ 	struct sc23xx_req_del_key *req;
+ 	struct sk_buff *skb;
+ 
++	flush_work(&vif->sdev->special_tx_work);
++
+ 	skb = sc23xx_cmd_alloc_skb(CMD_KEY, sizeof(*req), vif->idx);
+ 	if (!skb)
+ 		return -ENOMEM;
+@@ -668,14 +684,25 @@ int sc23xx_cmd_mgmt_tx(struct sc23xx_vif *vif, struct cfg80211_mgmt_tx_params *p
+ 	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
+ }
+ 
++static bool sc23xx_is_ip_mcast_mac(const u8 *addr)
++{
++	if (addr[0] == 0x33 && addr[1] == 0x33)
++		return true;
++	if (addr[0] == 0x01 && addr[1] == 0x00 && addr[2] == 0x5e &&
++	    !(addr[3] & 0x80))
++		return true;
++	return false;
++}
++
+ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
+ {
+ 	struct net_device *ndev = vif->wdev.netdev;
+ 	struct netdev_hw_addr *ha;
+ 	struct sk_buff *skb;
+-	u8 *addrs = NULL;
+ 	u8 max_mc = vif->sdev->max_mc_mac_addrs;
+-	u8 count = 0;
++	u8 *addrs;
++	int count = 0;
++	bool enable = true;
+ 
+ 	if (!max_mc)
+ 		return 0;
+@@ -685,19 +712,27 @@ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
+ 		return -ENOMEM;
+ 
+ 	netif_addr_lock_bh(ndev);
+-	if (netdev_mc_count(ndev) > max_mc) {
+-		netif_addr_unlock_bh(ndev);
+-		kfree(addrs);
+-		return -E2BIG;
+-	}
+-	netdev_for_each_mc_addr(ha, ndev) {
+-		if (count >= max_mc)
+-			break;
+-		memcpy(addrs + count * ETH_ALEN, ha->addr, ETH_ALEN);
+-		count++;
++	if (!(ndev->flags & IFF_MULTICAST) ||
++	    ndev->flags & (IFF_ALLMULTI | IFF_PROMISC)) {
++		enable = false;
++	} else {
++		netdev_for_each_mc_addr(ha, ndev) {
++			if (!sc23xx_is_ip_mcast_mac(ha->addr))
++				continue;
++			if (count >= max_mc) {
++				enable = false;
++				count = 0;
++				break;
++			}
++			memcpy(addrs + count * ETH_ALEN, ha->addr, ETH_ALEN);
++			count++;
++		}
+ 	}
+ 	netif_addr_unlock_bh(ndev);
+ 
++	if (!count)
++		enable = false;
++
+ 	skb = sc23xx_cmd_alloc_skb(CMD_MULTICAST_FILTER,
+ 				   2 + ETH_ALEN * count,
+ 				   vif->idx);
+@@ -706,7 +741,7 @@ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
+ 		return -ENOMEM;
+ 	}
+ 
+-	skb_put_u8(skb, 1);
++	skb_put_u8(skb, enable ? 1 : 0);
+ 	skb_put_u8(skb, count);
+ 	if (count)
+ 		skb_put_data(skb, addrs, count * ETH_ALEN);
+@@ -715,6 +750,19 @@ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
+ 	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
+ }
+ 
++int sc23xx_cmd_tx_data(struct sc23xx_dev *sdev, u8 ctx_id,
++		       const void *data, size_t len)
++{
++	struct sk_buff *skb;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_TX_DATA, len, ctx_id);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_data(skb, data, len);
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
+ int sc23xx_cmd_notify_ip_acquired(struct sc23xx_vif *vif, const u8 *ip, size_t len)
+ {
+ 	struct sk_buff *skb;
+@@ -779,11 +827,6 @@ void sc23xx_cmd_tx_addba_req(struct work_struct *work)
+ 	if (!sta->valid || !sta->ht_enabled || !sta->addba_retries)
+ 		return;
+ 
+-	mutex_lock(&sdev->pwr_state_lock);
+-	if (sdev->pwr_state == SC23XX_PWR_SUSPENDED && !sc23xx_wakeup_fw(sdev))
+-		sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
+-	mutex_unlock(&sdev->pwr_state_lock);
+-
+ 	skb = sc23xx_cmd_alloc_skb(CMD_ADDBA_REQ, sizeof(*req), sta->ctx_id);
+ 	if (!skb)
+ 		return;
+@@ -1141,6 +1184,7 @@ static void sc23xx_handle_disconnect(struct sc23xx_vif *vif, struct sk_buff *skb
+ 				      NULL, 0, false, GFP_KERNEL);
+ 	}
+ 
++	sc23xx_rx_reorder_flush_vif(vif->sdev, vif->idx);
+ 	vif->state = SC23XX_STATE_DISCONNECTED;
+ }
+ 
+@@ -1328,8 +1372,12 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 		return;
+ 	}
+ 
+-	spin_lock_irq(&sdev->sta_lock);
+ 	sta = &sdev->sta[hdr->sta_lut_index - SC23XX_STA_IDX_MIN];
++	if (hdr->action != SC23XX_ADD_LUT_IDX &&
++	    hdr->action != SC23XX_UPD_LUT_IDX)
++		sc23xx_rx_reorder_flush_sta(sdev, sta);
++
++	spin_lock_irq(&sdev->sta_lock);
+ 	if (hdr->action == SC23XX_ADD_LUT_IDX ||
+ 	    hdr->action == SC23XX_UPD_LUT_IDX) {
+ 		sta->ba_retry_after = 0;
+@@ -1341,6 +1389,7 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 	} else {
+ 		sta->valid = false;
+ 		sta->ht_enabled = false;
++		sta->ba_retry_after = 0;
+ 	}
+ 	spin_unlock_irq(&sdev->sta_lock);
+ 
+@@ -1375,7 +1424,7 @@ static void sc23xx_handle_fw_pwr_down(struct sc23xx_vif *vif)
+ 	if (ret)
+ 		netdev_err(vif->wdev.netdev, "failed to send pwr down ack\n");
+ 
+-	if (vif->sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
++	if (!ret && vif->sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
+ 		vif->sdev->pwr_state = SC23XX_PWR_SUSPENDED;
+ 
+ 	mutex_unlock(&vif->sdev->pwr_state_lock);
+diff --git a/drivers/net/wireless/unisoc/cmd.h b/drivers/net/wireless/unisoc/cmd.h
+index 827d038b1..295c83024 100644
+--- a/drivers/net/wireless/unisoc/cmd.h
++++ b/drivers/net/wireless/unisoc/cmd.h
+@@ -36,6 +36,8 @@ int sc23xx_cmd_set_rekey_data(struct sc23xx_vif *vif,
+ int sc23xx_cmd_mgmt_tx(struct sc23xx_vif *vif, struct cfg80211_mgmt_tx_params *params,
+ 		       u64 *cookie);
+ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif);
++int sc23xx_cmd_tx_data(struct sc23xx_dev *sdev, u8 ctx_id,
++		       const void *data, size_t len);
+ int sc23xx_cmd_notify_ip_acquired(struct sc23xx_vif *vif, const u8 *ip, size_t len);
+ int sc23xx_cmd_get_station(struct sc23xx_vif *vif, struct sc23xx_rsp_get_station *rsp);
+ int sc23xx_cmd_set_mac_addr(struct sc23xx_vif *vif, const u8 *mac_addr);
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+index 13c27093e..2471aa16a 100644
+--- a/drivers/net/wireless/unisoc/main.c
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -143,10 +143,14 @@ static int sc23xx_resume(struct wiphy *wiphy)
+ 	int ret;
+ 
+ 	mutex_lock(&sdev->pwr_state_lock);
++	ret = 0;
+ 	if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
+-		sc23xx_wakeup_fw(sdev);
+-	sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++		ret = sc23xx_wakeup_fw(sdev);
++	if (!ret)
++		sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
+ 	mutex_unlock(&sdev->pwr_state_lock);
++	if (ret)
++		return ret;
+ 
+ 	ret = sc23xx_set_suspend(sdev, false);
+ 	if (ret)
+@@ -571,6 +575,8 @@ void *sc23xx_alloc_device(struct device *dev, size_t size,
+ 	init_waitqueue_head(&sdev->rsp_wait);
+ 	init_waitqueue_head(&sdev->tx_wait);
+ 	skb_queue_head_init(&sdev->rsp_q);
++	skb_queue_head_init(&sdev->special_tx_q);
++	INIT_WORK(&sdev->special_tx_work, sc23xx_special_tx_work);
+ 	INIT_LIST_HEAD(&sdev->tx_queue);
+ 	INIT_LIST_HEAD(&sdev->tx_buf_cache);
+ 	hash_init(sdev->tx_buf_table);
+@@ -625,9 +631,7 @@ void *sc23xx_alloc_device(struct device *dev, size_t size,
+ 	sdev->band_5ghz.vht_cap.cap =
+ 		IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_7991 |
+ 		IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+-		IEEE80211_VHT_CAP_BEAMFORMEE_STS_SHIFT |
+ 		IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
+-		IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT |
+ 		IEEE80211_VHT_CAP_VHT_TXOP_PS;
+ 	sdev->band_5ghz.vht_cap.vht_mcs.rx_mcs_map = 0xfff0;
+ 	sdev->band_5ghz.vht_cap.vht_mcs.tx_mcs_map = 0xfff0;
+@@ -748,7 +752,6 @@ EXPORT_SYMBOL_GPL(sc23xx_register_device);
+ void sc23xx_unregister_device(struct sc23xx_dev *sdev)
+ {
+ 	struct sc23xx_vif *vif;
+-	struct sc23xx_sta *sta;
+ 	int i, tid;
+ 
+ 	unregister_inetaddr_notifier(&sdev->inetaddr_nb);
+@@ -771,20 +774,19 @@ void sc23xx_unregister_device(struct sc23xx_dev *sdev)
+ 	wiphy_unlock(sdev->wiphy);
+ 	rtnl_unlock();
+ 
++	cancel_work_sync(&sdev->special_tx_work);
++	skb_queue_purge(&sdev->special_tx_q);
+ 	drain_workqueue(sdev->evt_wq);
+-	for (i = 0; i < SC23XX_STA_IDX_NUM; i++)
+-		cancel_delayed_work_sync(&sdev->sta[i].tx_ba_setup);
+-
+-	spin_lock_irq(&sdev->sta_lock);
+ 	for (i = 0; i < SC23XX_STA_IDX_NUM; i++) {
+-		sta = &sdev->sta[i];
++		cancel_delayed_work_sync(&sdev->sta[i].tx_ba_setup);
++		sc23xx_rx_reorder_flush_sta(sdev, &sdev->sta[i]);
+ 		for (tid = 0; tid < SC23XX_MAX_TID_NUM; tid++) {
+-			kfree(sta->r[tid].buf);
+-			sta->r[tid].buf = NULL;
+-			timer_shutdown(&sta->r[tid].timer);
++			struct sc23xx_reorder_data *r = &sdev->sta[i].r[tid];
++
++			if (r->sdev)
++				timer_shutdown_sync(&r->timer);
+ 		}
+ 	}
+-	spin_unlock_irq(&sdev->sta_lock);
+ 
+ 	wiphy_unregister(sdev->wiphy);
+ 	sc23xx_free_txrx_buffers(sdev);
+diff --git a/drivers/net/wireless/unisoc/reorder.c b/drivers/net/wireless/unisoc/reorder.c
+index f8e9dffad..09976e9a3 100644
+--- a/drivers/net/wireless/unisoc/reorder.c
++++ b/drivers/net/wireless/unisoc/reorder.c
+@@ -91,7 +91,7 @@ static void reorder_timeout(struct timer_list *t)
+ 
+ 	spin_lock_irq(&r->sdev->sta_lock);
+ 
+-	if (!r->buf)
++	if (!r->buf || timer_pending(&r->timer))
+ 		goto out;
+ 
+ 	/* Drop all frames in the buffer, keeping the free space at the end. */
+@@ -179,6 +179,30 @@ void sc23xx_rx_reorder(struct sc23xx_dev *sdev, struct sk_buff *skb)
+ 	dev_kfree_skb_any(skb);
+ }
+ 
++static void sc23xx_rx_reorder_free_locked(struct sc23xx_reorder_data *r)
++{
++	int i;
++
++	if (!r->buf)
++		return;
++
++	for (i = 0; i < r->win_size; i++) {
++		struct sk_buff *skb, *tmp;
++
++		list_for_each_entry_safe(skb, tmp, &r->buf[i], list) {
++			skb_list_del_init(skb);
++			dev_kfree_skb_any(skb);
++		}
++	}
++
++	kfree(r->buf);
++	r->buf = NULL;
++	r->win_size = 0;
++	r->buf_pos = 0;
++	r->seq_start = SC23XX_SEQ_INVALID;
++	timer_delete(&r->timer);
++}
++
+ void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
+ 			 u16 win_start, u16 win_size)
+ {
+@@ -204,7 +228,7 @@ void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
+ 	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
+ 	if (sta->valid) {
+ 		r = &sta->r[tid];
+-		kfree(r->buf);
++		sc23xx_rx_reorder_free_locked(r);
+ 
+ 		/* The firmware provides a starting sequence number in
+ 		 * win_start, but we cannot use it because this function runs
+@@ -213,11 +237,12 @@ void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
+ 		 * after this handler is finished.
+ 		 */
+ 		r->seq_start = SC23XX_SEQ_INVALID;
++		r->buf_pos = 0;
+ 		r->win_size = win_size;
+-		r->sdev = sdev;
+-
+-		if (!r->buf)
++		if (!r->sdev) {
++			r->sdev = sdev;
+ 			timer_setup(&r->timer, reorder_timeout, 0);
++		}
+ 		r->buf = reorder_buf;
+ 	} else {
+ 		wiphy_err(sdev->wiphy, "addba for unknown sta %d\n",
+@@ -242,8 +267,40 @@ void sc23xx_rx_delba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid)
+ 
+ 	spin_lock_irq(&sdev->sta_lock);
+ 	sta = &sdev->sta[sta_lut_idx - SC23XX_STA_IDX_MIN];
+-	kfree(sta->r[tid].buf);
+-	sta->r[tid].buf = NULL;
+-	timer_shutdown(&sta->r[tid].timer);
++	sc23xx_rx_reorder_free_locked(&sta->r[tid]);
++	spin_unlock_irq(&sdev->sta_lock);
++}
++
++void sc23xx_rx_reorder_flush_sta(struct sc23xx_dev *sdev,
++				 struct sc23xx_sta *sta)
++{
++	int tid;
++
++	spin_lock_irq(&sdev->sta_lock);
++	for (tid = 0; tid < SC23XX_MAX_TID_NUM; tid++)
++		sc23xx_rx_reorder_free_locked(&sta->r[tid]);
+ 	spin_unlock_irq(&sdev->sta_lock);
+ }
++
++void sc23xx_rx_reorder_flush_vif(struct sc23xx_dev *sdev, u8 ctx_id)
++{
++	int i, tid;
++
++	for (i = 0; i < SC23XX_STA_IDX_NUM; i++) {
++		struct sc23xx_sta *sta = &sdev->sta[i];
++		bool match = false;
++
++		spin_lock_irq(&sdev->sta_lock);
++		if (sta->valid && sta->ctx_id == ctx_id) {
++			match = true;
++			sta->valid = false;
++			sta->ht_enabled = false;
++			sta->ba_retry_after = 0;
++			for (tid = 0; tid < SC23XX_MAX_TID_NUM; tid++)
++				sc23xx_rx_reorder_free_locked(&sta->r[tid]);
++		}
++		spin_unlock_irq(&sdev->sta_lock);
++		if (match)
++			cancel_delayed_work(&sta->tx_ba_setup);
++	}
++}
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+index a5279c179..46a488dca 100644
+--- a/drivers/net/wireless/unisoc/sc23xx.h
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -106,6 +106,8 @@ struct sc23xx_dev {
+ 	struct sk_buff_head rsp_q;
+ 	wait_queue_head_t rsp_wait;
+ 	struct workqueue_struct *evt_wq;
++	struct sk_buff_head special_tx_q;
++	struct work_struct special_tx_work;
+ 	struct notifier_block inetaddr_nb;
+ 
+ 	spinlock_t tx_buf_lock;
+diff --git a/drivers/net/wireless/unisoc/sipc.c b/drivers/net/wireless/unisoc/sipc.c
+index 236a3703b..60ac0e9c2 100644
+--- a/drivers/net/wireless/unisoc/sipc.c
++++ b/drivers/net/wireless/unisoc/sipc.c
+@@ -74,7 +74,8 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 		if (!sc23xx_tx_fill_needed(sdev) &&
+ 		    !sc23xx_rx_fill_needed(sdev)) {
+ 			mutex_lock(&sdev->pwr_state_lock);
+-			sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++			if (sdev->pwr_state == SC23XX_PWR_ACTIVE)
++				sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
+ 			mutex_unlock(&sdev->pwr_state_lock);
+ 
+ 			wait_event_interruptible(sdev->tx_wait,
+@@ -82,11 +83,20 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 						 sc23xx_rx_fill_needed(sdev) ||
+ 						 kthread_should_stop());
+ 
+-			mutex_lock(&sdev->pwr_state_lock);
+-			if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
+-				sc23xx_wakeup_fw(sdev);
++			if (kthread_should_stop())
++				break;
++		}
++
++		mutex_lock(&sdev->pwr_state_lock);
++		ret = 0;
++		if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
++			ret = sc23xx_wakeup_fw(sdev);
++		if (!ret)
+ 			sdev->pwr_state = SC23XX_PWR_ACTIVE;
+-			mutex_unlock(&sdev->pwr_state_lock);
++		mutex_unlock(&sdev->pwr_state_lock);
++		if (ret) {
++			schedule_timeout_interruptible(msecs_to_jiffies(100));
++			continue;
+ 		}
+ 
+ 		if (!sc23xx_rx_fill_addr_list(sdev, rx_list, &len,
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index 0a140c2c4..939828d11 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/of_reserved_mem.h>
++#include <linux/ipv6.h>
++#include <linux/udp.h>
+ #include <net/ip.h>
+ 
+ #include "cmd.h"
+@@ -281,21 +283,208 @@ void sc23xx_rx_msg(struct sc23xx_dev *sdev, enum sc23xx_msg_type type,
+ }
+ EXPORT_SYMBOL_GPL(sc23xx_rx_msg);
+ 
++static u8 sc23xx_find_sta_lut_index(struct sc23xx_vif *vif, const u8 *dest,
++				    bool trigger_ba)
++{
++	unsigned long flags;
++	u8 i, lut_idx = 0;
++
++	spin_lock_irqsave(&vif->sdev->sta_lock, flags);
++	for (i = SC23XX_STA_IDX_MIN; i <= SC23XX_STA_IDX_MAX; i++) {
++		struct sc23xx_sta *sta = &vif->sdev->sta[i - SC23XX_STA_IDX_MIN];
++
++		if (!sta->valid || sta->ctx_id != vif->idx)
++			continue;
++
++		if (trigger_ba && vif->mode == SC23XX_MODE_STATION &&
++		    sta->ht_enabled && sta->ba_retry_after &&
++		    time_after_eq(jiffies, sta->ba_retry_after)) {
++			sta->ba_retry_after = 0;
++			sta->addba_retries = 3;
++			queue_delayed_work(vif->sdev->evt_wq, &sta->tx_ba_setup, 0);
++		}
++
++		/* use first entry as fallback in STA mode */
++		if (vif->mode != SC23XX_MODE_AP && !lut_idx)
++			lut_idx = i;
++
++		if (!memcmp(sta->addr, dest, ETH_ALEN)) {
++			lut_idx = i;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&vif->sdev->sta_lock, flags);
++
++	if (!lut_idx) {
++		if (vif->mode == SC23XX_MODE_AP)
++			lut_idx = SC23XX_STA_IDX_AP_MULTICAST;
++		else
++			netdev_err(vif->wdev.netdev,
++			           "no STA index found - connection lost?\n");
++	}
++
++	return lut_idx;
++}
++
++static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags)
++{
++	struct ethhdr eh_buf, *eh;
++	u16 proto;
++
++	eh = skb_header_pointer(skb, 0, sizeof(eh_buf), &eh_buf);
++	if (!eh)
++		return false;
++
++	proto = ntohs(eh->h_proto);
++	switch (proto) {
++	case ETH_P_PAE:
++	case 0x88b4: /* WAI */
++		*tx_flags = 0;
++		return true;
++	case ETH_P_ARP:
++	case 0x890d: /* TDLS */
++	case 0x88c7: /* RSN preauth */
++		*tx_flags = SC23XX_TX_NO_AGGREGATION;
++		return true;
++	case ETH_P_IP: {
++		struct iphdr ip_buf, *iph;
++		struct udphdr udp_buf, *udph;
++		u16 sport, dport;
++
++		iph = skb_header_pointer(skb, ETH_HLEN, sizeof(ip_buf), &ip_buf);
++		if (!iph || iph->ihl < 5 || (ntohs(iph->frag_off) & 0x1fff) ||
++		    iph->protocol != IPPROTO_UDP)
++			return false;
++		udph = skb_header_pointer(skb, ETH_HLEN + iph->ihl * 4,
++					  sizeof(udp_buf), &udp_buf);
++		if (!udph)
++			return false;
++		sport = ntohs(udph->source);
++		dport = ntohs(udph->dest);
++		if (sport == 67 || sport == 68 || dport == 67 || dport == 68 ||
++		    sport == 53 || dport == 53) {
++			*tx_flags = 0;
++			return true;
++		}
++		return false;
++	}
++	case ETH_P_IPV6: {
++		struct ipv6hdr ip6_buf, *ip6h;
++		struct udphdr udp_buf, *udph;
++		u16 sport, dport;
++
++		ip6h = skb_header_pointer(skb, ETH_HLEN, sizeof(ip6_buf), &ip6_buf);
++		if (!ip6h)
++			return false;
++		if (ip6h->nexthdr == IPPROTO_ICMPV6) {
++			*tx_flags = 0;
++			return true;
++		}
++		if (ip6h->nexthdr != IPPROTO_UDP)
++			return false;
++		udph = skb_header_pointer(skb, ETH_HLEN + sizeof(*ip6h),
++					  sizeof(udp_buf), &udp_buf);
++		if (!udph)
++			return false;
++		sport = ntohs(udph->source);
++		dport = ntohs(udph->dest);
++		if (sport == 546 || sport == 547 || dport == 546 || dport == 547 ||
++		    sport == 53 || dport == 53) {
++			*tx_flags = 0;
++			return true;
++		}
++		return false;
++	}
++	default:
++		return false;
++	}
++}
++
++/* Called from ndo_start_xmit (softirqs disabled) */
++bool sc23xx_tx_special_data(struct sc23xx_vif *vif, struct sk_buff *skb)
++{
++	struct sc23xx_dev *sdev = vif->sdev;
++	struct sc23xx_tx_data_hdr *hdr;
++	u8 dest[ETH_ALEN];
++	size_t pad = sdev->use_dma ? sizeof(struct sc23xx_addr) : 0;
++	u16 eth_len;
++	u8 tx_flags = 0, lut_idx;
++
++	if (!sc23xx_is_special_data(skb, &tx_flags))
++		return false;
++
++	if (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb))
++		return false;
++
++	if (skb_queue_len(&sdev->special_tx_q) >= 128)
++		return false;
++
++	if (skb_linearize(skb))
++		return false;
++
++	if (skb->len < ETH_HLEN || skb->len > 1600)
++		return false;
++
++	if (skb_cow_head(skb, sizeof(*hdr) + pad))
++		return false;
++
++	memcpy(dest, skb->data, ETH_ALEN);
++	eth_len = skb->len;
++	lut_idx = sc23xx_find_sta_lut_index(vif, dest, false);
++	if (!lut_idx)
++		return false;
++
++	hdr = skb_push(skb, sizeof(*hdr));
++	memset(hdr, 0, sizeof(*hdr));
++	hdr->common.type = SC23XX_HDR_TYPE_CMD;
++	hdr->common.ctx_id = vif->idx;
++	hdr->offset = sizeof(*hdr);
++	hdr->tx_flags = tx_flags;
++	put_unaligned_le16(eth_len, &hdr->pkt_len);
++	if (vif->mode == SC23XX_MODE_AP && lut_idx <= SC23XX_STA_IDX_P2P_GROUP)
++		hdr->msdu_tid = 1;
++	hdr->sta_lut_index = lut_idx;
++
++	if (pad)
++		memset(skb_push(skb, pad), 0, pad);
++
++	skb->cb[0] = vif->idx;
++	skb_queue_tail(&sdev->special_tx_q, skb);
++	schedule_work(&sdev->special_tx_work);
++	return true;
++}
++
++void sc23xx_special_tx_work(struct work_struct *work)
++{
++	struct sc23xx_dev *sdev = container_of(work, struct sc23xx_dev,
++					       special_tx_work);
++	struct sk_buff *skb;
++
++	while ((skb = skb_dequeue(&sdev->special_tx_q)) != NULL) {
++		u8 ctx_id = skb->cb[0];
++		int ret = sc23xx_cmd_tx_data(sdev, ctx_id, skb->data, skb->len);
++
++		if (ret)
++			wiphy_warn_ratelimited(sdev->wiphy,
++					       "special CMD_TX_DATA failed: %d\n", ret);
++		dev_kfree_skb(skb);
++	}
++}
++
+ /* Called from ndo_start_xmit (softirqs disabled) */
+ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
+ {
+ 	struct ethhdr *ethhdr = (void *)skb->data;
+ 	struct sc23xx_tx_data_hdr *hdr;
+-	unsigned long flags;
+ 	u16 tx_len = skb->len;
+-	u8 i, tx_flags = 0;
++	u8 tx_flags = 0;
+ 
+ 	if (skb->ip_summed == CHECKSUM_PARTIAL) {
+ 		u8 protocol = 0;
+ 
+-		if (skb->protocol == ETH_P_IPV6)
++		if (skb->protocol == htons(ETH_P_IPV6))
+ 			protocol = ipv6_hdr(skb)->nexthdr;
+-		else if (skb->protocol == ETH_P_IP)
++		else if (skb->protocol == htons(ETH_P_IP))
+ 			protocol = ip_hdr(skb)->protocol;
+ 
+ 		if (protocol == IPPROTO_TCP)
+@@ -316,38 +505,7 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 	put_unaligned_le16(skb->transport_header - skb->mac_header,
+ 			   &hdr->tcp_udp_header_offset);
+ 
+-	spin_lock_irqsave(&vif->sdev->sta_lock, flags);
+-	for (i = SC23XX_STA_IDX_MIN; i <= SC23XX_STA_IDX_MAX; i++) {
+-		struct sc23xx_sta *sta = &vif->sdev->sta[i - SC23XX_STA_IDX_MIN];
+-
+-		if (!sta->valid || sta->ctx_id != vif->idx)
+-			continue;
+-
+-		if (vif->mode == SC23XX_MODE_STATION && sta->ht_enabled &&
+-		    sta->ba_retry_after && time_after_eq(jiffies, sta->ba_retry_after)) {
+-			sta->ba_retry_after = 0;
+-			sta->addba_retries = 3;
+-			queue_delayed_work(vif->sdev->evt_wq, &sta->tx_ba_setup, 0);
+-		}
+-
+-		/* use first entry as fallback in STA mode */
+-		if (vif->mode != SC23XX_MODE_AP && !hdr->sta_lut_index)
+-			hdr->sta_lut_index = i;
+-
+-		if (!memcmp(sta->addr, ethhdr->h_dest, ETH_ALEN)) {
+-			hdr->sta_lut_index = i;
+-			break;
+-		}
+-	}
+-	spin_unlock_irqrestore(&vif->sdev->sta_lock, flags);
+-
+-	if (!hdr->sta_lut_index) {
+-		if (vif->mode == SC23XX_MODE_AP)
+-			hdr->sta_lut_index = SC23XX_STA_IDX_AP_MULTICAST;
+-		else
+-			netdev_err(vif->wdev.netdev,
+-			           "no STA index found - connection lost?\n");
+-	}
++	hdr->sta_lut_index = sc23xx_find_sta_lut_index(vif, ethhdr->h_dest, true);
+ }
+ 
+ /* Called from ndo_start_xmit (softirqs disabled) */
+diff --git a/drivers/net/wireless/unisoc/txrx.h b/drivers/net/wireless/unisoc/txrx.h
+index b89b3d545..baa976e5f 100644
+--- a/drivers/net/wireless/unisoc/txrx.h
++++ b/drivers/net/wireless/unisoc/txrx.h
+@@ -12,8 +12,13 @@ void sc23xx_rx_reorder(struct sc23xx_dev *sdev, struct sk_buff *skb);
+ void sc23xx_rx_addba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid,
+ 			 u16 win_start, u16 win_size);
+ void sc23xx_rx_delba_req(struct sc23xx_dev *sdev, u8 sta_lut_idx, u8 tid);
++void sc23xx_rx_reorder_flush_sta(struct sc23xx_dev *sdev,
++				 struct sc23xx_sta *sta);
++void sc23xx_rx_reorder_flush_vif(struct sc23xx_dev *sdev, u8 ctx_id);
+ void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb);
+ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb);
++bool sc23xx_tx_special_data(struct sc23xx_vif *vif, struct sk_buff *skb);
++void sc23xx_special_tx_work(struct work_struct *work);
+ void sc23xx_free_txrx_buffers(struct sc23xx_dev *sdev);
+ 
+ #endif
+diff --git a/drivers/net/wireless/unisoc/vif.c b/drivers/net/wireless/unisoc/vif.c
+index c8adaf9de..dab2ba407 100644
+--- a/drivers/net/wireless/unisoc/vif.c
++++ b/drivers/net/wireless/unisoc/vif.c
+@@ -97,6 +97,7 @@ static int sc23xx_close(struct net_device *ndev)
+ 	int ret;
+ 
+ 	cancel_work_sync(&vif->mc_work);
++	flush_work(&vif->sdev->special_tx_work);
+ 	flush_workqueue(vif->sdev->evt_wq);
+ 	ret = sc23xx_cmd_close(vif);
+ 	if (ret)
+@@ -161,6 +162,9 @@ static netdev_tx_t sc23xx_start_xmit(struct sk_buff *skb, struct net_device *nde
+ 	ndev->stats.tx_packets++;
+ 	ndev->stats.tx_bytes += skb->len;
+ 
++	if (sc23xx_tx_special_data(vif, skb))
++		return NETDEV_TX_OK;
++
+ 	sc23xx_tx_prepare(vif, skb);
+ 	sc23xx_tx_data(vif->sdev, skb);
+ 
+-- 
+2.56.0
+

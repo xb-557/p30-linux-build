@@ -1,0 +1,95 @@
+From 3377549a89fcfea66eb9a37ba71568aeded1c86e Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:10:03 +0800
+Subject: [PATCH 09/61] p30: 0008-bt-sprd-sipc-p30
+
+---
+ drivers/bluetooth/btsprdsipc.c | 16 ++++++++++++++++
+ include/net/bluetooth/hci.h    |  1 +
+ net/bluetooth/hci_sync.c       |  3 ++-
+ 3 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/btsprdsipc.c b/drivers/bluetooth/btsprdsipc.c
+index b3d79bb5a..731da2a3a 100644
+--- a/drivers/bluetooth/btsprdsipc.c
++++ b/drivers/bluetooth/btsprdsipc.c
+@@ -15,6 +15,10 @@
+ 
+ #include "hci_uart.h"
+ 
++/* Keep bring-up opt-in until repeated boots are stable. */
++static bool p30_enable;
++module_param(p30_enable, bool, 0600);
++
+ struct btsprdsipc {
+ 	struct hci_dev *hdev;
+ 	struct hci_uart hu;
+@@ -148,6 +152,9 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
+ 	struct hci_dev *hdev;
+ 	int ret;
+ 
++	if (!p30_enable)
++		return -ENODEV;
++
+ 	bts = devm_kzalloc(&rpdev->dev, sizeof(*bts), GFP_KERNEL);
+ 	if (!bts)
+ 		return -ENOMEM;
+@@ -158,6 +165,10 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
+ 		return ret;
+ 	}
+ 
++	if (fw->size != 160) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
+ 	bts->pskey_cfg_len = fw->size;
+ 	bts->pskey_cfg = devm_kmemdup(&rpdev->dev, fw->data, fw->size, GFP_KERNEL);
+ 	release_firmware(fw);
+@@ -170,6 +181,10 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
+ 		return ret;
+ 	}
+ 
++	if (fw->size != 252) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
+ 	bts->rf_cfg_len = fw->size;
+ 	bts->rf_cfg = devm_kmemdup(&rpdev->dev, fw->data, fw->size, GFP_KERNEL);
+ 	release_firmware(fw);
+@@ -194,6 +209,7 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
+ 	hdev->set_bdaddr = btsprdsipc_set_bdaddr;
+ 
+ 	hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
++	hci_set_quirk(hdev, HCI_QUIRK_P30_SKIP_LINK_POLICY);
+ 
+ 	ret = hci_register_dev(hdev);
+ 	if (ret < 0)
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+index 572b1c620..34c25100c 100644
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -154,6 +154,7 @@ enum {
+ 	 * during the hdev->setup vendor callback.
+ 	 */
+ 	HCI_QUIRK_USE_BDADDR_PROPERTY,
++	HCI_QUIRK_P30_SKIP_LINK_POLICY,
+ 
+ 	/* When this quirk is set, the Bluetooth Device Address provided by
+ 	 * the 'local-bd-address' fwnode property is incorrectly specified in
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index fd3aacdea..771c7a4e3 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -4214,7 +4214,8 @@ static int hci_setup_link_policy_sync(struct hci_dev *hdev)
+ 	struct hci_cp_write_def_link_policy cp;
+ 	u16 link_policy = 0;
+ 
+-	if (!(hdev->commands[5] & 0x10))
++	if (hci_test_quirk(hdev, HCI_QUIRK_P30_SKIP_LINK_POLICY) ||
++	    !(hdev->commands[5] & 0x10))
+ 		return 0;
+ 
+ 	memset(&cp, 0, sizeof(cp));
+-- 
+2.56.0
+

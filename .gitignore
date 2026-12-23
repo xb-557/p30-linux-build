@@ -1,0 +1,8 @@
+# Build outputs and generated files
+build/
+out/
+*.o
+*.so
+*.so.*
+*.dtb
+*.cmd

@@ -1,0 +1,38 @@
+From a698801db349c8d5c6ce9fbb9f62ec691dd6164a Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 19:11:55 +0800
+Subject: [PATCH 59/61] arm64: configs: p30: build CONFIG_FUSE_FS into kernel
+ and drop unused Intel NICs
+
+Make FUSE built-in so /dev/fuse and xdg-document-portal work out of the box
+across kernel upgrades without out-of-tree module version mismatches, while
+omitting unused PCIe E1000/IGB drivers to keep Image within the boot slot.
+---
+ arch/arm64/configs/p30.config | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/configs/p30.config b/arch/arm64/configs/p30.config
+index 35c3cf329..6635a5876 100644
+--- a/arch/arm64/configs/p30.config
++++ b/arch/arm64/configs/p30.config
+@@ -120,6 +120,7 @@ CONFIG_OVERLAY_FS=y
+ CONFIG_SQUASHFS=y
+ CONFIG_SQUASHFS_ZSTD=y
+ CONFIG_AUTOFS_FS=y
++CONFIG_FUSE_FS=y
+ CONFIG_ZRAM=y
+ CONFIG_ZRAM_BACKEND_ZSTD=y
+ CONFIG_TMPFS_POSIX_ACL=y
+@@ -139,7 +140,9 @@ CONFIG_IP_NF_NAT=y
+ CONFIG_IP_NF_TARGET_MASQUERADE=y
+ 
+ # Omit the unused Intel PCIe NIC to fit the stock boot template.
++# CONFIG_E1000 is not set
+ # CONFIG_E1000E is not set
++# CONFIG_IGB is not set
+ 
+ # Fit the built-in rescue initramfs in the stock boot template.
+ CONFIG_RD_XZ=y
+-- 
+2.56.0
+

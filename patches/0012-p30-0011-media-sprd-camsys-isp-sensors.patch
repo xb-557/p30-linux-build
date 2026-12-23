@@ -1,0 +1,171 @@
+From 738b293fc81d5e1d6a4394342a6288763a4676aa Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:10:04 +0800
+Subject: [PATCH 12/61] p30: 0011-media-sprd-camsys-isp-sensors
+
+---
+ drivers/media/i2c/ov02a10.c                 | 11 ++++++-----
+ drivers/media/i2c/ov5675.c                  |  7 +++++++
+ drivers/media/platform/sprd/camsys/camsys.c |  5 +++--
+ drivers/media/platform/sprd/camsys/camsys.h |  2 ++
+ drivers/media/platform/sprd/camsys/csi.c    |  3 ++-
+ drivers/media/platform/sprd/isp/isp.c       |  6 ++++--
+ 6 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/media/i2c/ov02a10.c b/drivers/media/i2c/ov02a10.c
+index 143dcfe10..d019b554e 100644
+--- a/drivers/media/i2c/ov02a10.c
++++ b/drivers/media/i2c/ov02a10.c
+@@ -821,16 +821,18 @@ static int ov02a10_check_hwcfg(struct device *dev, struct ov02a10 *ov02a10)
+ 		return -ENXIO;
+ 
+ 	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
+-	fwnode_handle_put(ep);
+-	if (ret)
++	if (ret) {
++		fwnode_handle_put(ep);
+ 		return ret;
++	}
+ 
+ 	/* Optional indication of MIPI clock voltage unit */
+ 	ret = fwnode_property_read_u32(ep, "ovti,mipi-clock-voltage",
+ 				       &clk_volt);
+ 
+-	if (!ret)
+-		ov02a10->mipi_clock_voltage = clk_volt;
++	fwnode_handle_put(ep);
++	ov02a10->mipi_clock_voltage = ret ? OV02A10_MIPI_TX_SPEED_DEFAULT : clk_volt;
++	ret = 0;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(link_freq_menu_items); i++) {
+ 		for (j = 0; j < bus_cfg.nr_of_link_frequencies; j++) {
+@@ -874,7 +876,6 @@ static int ov02a10_probe(struct i2c_client *client)
+ 	v4l2_i2c_subdev_init(&ov02a10->subdev, client, &ov02a10_subdev_ops);
+ 	ov02a10->subdev.internal_ops = &ov02a10_internal_ops;
+ 
+-	ov02a10->mipi_clock_voltage = OV02A10_MIPI_TX_SPEED_DEFAULT;
+ 	ov02a10->fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+ 
+ 	/* Optional indication of physical rotation of sensor */
+diff --git a/drivers/media/i2c/ov5675.c b/drivers/media/i2c/ov5675.c
+index 508149485..00874b5ab 100644
+--- a/drivers/media/i2c/ov5675.c
++++ b/drivers/media/i2c/ov5675.c
+@@ -501,6 +501,7 @@ struct ov5675 {
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	struct clk *xvclk;
+ 	struct gpio_desc *reset_gpio;
++	struct gpio_desc *pwdn_gpio;
+ 	struct regulator_bulk_data supplies[OV5675_NUM_SUPPLIES];
+ 
+ 	/* V4L2 Controls */
+@@ -974,6 +975,7 @@ static int ov5675_power_off(struct device *dev)
+ 
+ 	clk_disable_unprepare(ov5675->xvclk);
+ 	gpiod_set_value_cansleep(ov5675->reset_gpio, 1);
++	gpiod_set_value_cansleep(ov5675->pwdn_gpio, 1);
+ 	regulator_bulk_disable(OV5675_NUM_SUPPLIES, ov5675->supplies);
+ 
+ 	return 0;
+@@ -992,6 +994,7 @@ static int ov5675_power_on(struct device *dev)
+ 	}
+ 
+ 	gpiod_set_value_cansleep(ov5675->reset_gpio, 1);
++	gpiod_set_value_cansleep(ov5675->pwdn_gpio, 0);
+ 
+ 	ret = regulator_bulk_enable(OV5675_NUM_SUPPLIES, ov5675->supplies);
+ 	if (ret) {
+@@ -1203,6 +1206,10 @@ static int ov5675_get_hwcfg(struct ov5675 *ov5675)
+ 		goto check_hwcfg_error;
+ 	}
+ 
++	ov5675->pwdn_gpio = devm_gpiod_get_optional(dev, "powerdown",
++						    GPIOD_OUT_HIGH);
++	if (IS_ERR(ov5675->pwdn_gpio))
++		return PTR_ERR(ov5675->pwdn_gpio);
+ 	ov5675->reset_gpio = devm_gpiod_get_optional(dev, "reset",
+ 						     GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ov5675->reset_gpio)) {
+diff --git a/drivers/media/platform/sprd/camsys/camsys.c b/drivers/media/platform/sprd/camsys/camsys.c
+index fb29c10fe..433a99c36 100644
+--- a/drivers/media/platform/sprd/camsys/camsys.c
++++ b/drivers/media/platform/sprd/camsys/camsys.c
+@@ -130,9 +130,10 @@ static int sprd_camsys_parse_ports(struct sprd_camsys *cs)
+ 			goto err_out;
+ 		}
+ 
+-		if (vep.bus.mipi_csi2.num_data_lanes != ret) {
++		sl->active_lanes = vep.bus.mipi_csi2.num_data_lanes;
++		if (!sl->active_lanes || sl->active_lanes > ret) {
+ 			dev_err(&cs->pdev->dev,
+-				"%pOF: port should have %d data lanes\n",
++				"%pOF: port requires 1..%d data lanes\n",
+ 				node, ret);
+ 			ret = -EINVAL;
+ 			goto err_out;
+diff --git a/drivers/media/platform/sprd/camsys/camsys.h b/drivers/media/platform/sprd/camsys/camsys.h
+index 572c79330..3e5001b41 100644
+--- a/drivers/media/platform/sprd/camsys/camsys.h
++++ b/drivers/media/platform/sprd/camsys/camsys.h
+@@ -167,6 +167,7 @@ struct sprd_csi {
+ 	struct clk *mipi_clk;
+ 	void __iomem *regs;
+ 	unsigned int phy_id;
++	unsigned int active_lanes;
+ 	unsigned int dcam_id;
+ };
+ 
+@@ -227,6 +228,7 @@ struct sprd_dcam_hw_ops {
+ struct sprd_camsys_sensor_link {
+ 	struct v4l2_async_connection async;
+ 	unsigned int phy_id;
++	unsigned int active_lanes;
+ };
+ 
+ struct sprd_camsys {
+diff --git a/drivers/media/platform/sprd/camsys/csi.c b/drivers/media/platform/sprd/camsys/csi.c
+index f02e55291..bdeb83c22 100644
+--- a/drivers/media/platform/sprd/camsys/csi.c
++++ b/drivers/media/platform/sprd/camsys/csi.c
+@@ -79,7 +79,7 @@ static int sprd_csi_s_stream(struct v4l2_subdev *sd, int enable)
+ 		ret = sprd_csi_port_get_lane_count(csi->phy_id);
+ 		if (ret < 0)
+ 			return ret;
+-		writel(ret - 1, csi->regs + CSI_LANE_NUMBER);
++		writel(csi->active_lanes - 1, csi->regs + CSI_LANE_NUMBER);
+ 	} else {
+ 		writel(0, csi->regs + CSI_PHY_PD_N);
+ 		csi->hw->setup_phy(csi, 0);
+@@ -170,6 +170,7 @@ static int sprd_csi_link_setup(struct media_entity *entity,
+ 		dev_dbg(csi->dev, "using PHY %d for %s\n",
+ 			sl->phy_id, remote->entity->name);
+ 		csi->phy_id = sl->phy_id;
++		csi->active_lanes = sl->active_lanes;
+ 	}
+ 
+ 	if ((local->flags & MEDIA_PAD_FL_SOURCE) &&
+diff --git a/drivers/media/platform/sprd/isp/isp.c b/drivers/media/platform/sprd/isp/isp.c
+index 503efb05b..f169d19c4 100644
+--- a/drivers/media/platform/sprd/isp/isp.c
++++ b/drivers/media/platform/sprd/isp/isp.c
+@@ -297,13 +297,15 @@ static int sprd_isp_probe(struct platform_device *pdev)
+ 		return PTR_ERR(isp->base);
+ 
+ 	for (i = 0; i < SPRD_ISP_NUM_IRQS; i++) {
+-		char name[32];
++		const char *name;
+ 
+ 		isp->irq[i] = platform_get_irq(pdev, i);
+ 		if (isp->irq[i] <= 0)
+ 			return -EINVAL;
+ 
+-		snprintf(name, sizeof(name), "sprd-isp-ch%d", i);
++		name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "sprd-isp-ch%d", i);
++		if (!name)
++			return -ENOMEM;
+ 
+ 		ret = devm_request_irq(&pdev->dev, isp->irq[i],
+ 				       isp->hw->handle_irq,
+-- 
+2.56.0
+

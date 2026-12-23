@@ -1,0 +1,547 @@
+From d9eedfcdadab315774cfddc73be5d9f580ce8f16 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:10:01 +0800
+Subject: [PATCH 07/61] p30: 0006-rproc-sipc-pmsys-wcn-gnss-shub
+
+---
+ drivers/gnss/sprd.c                      |  4 +-
+ drivers/iio/accel/sprd_shub_accel.c      |  1 +
+ drivers/iio/common/sprd_shub/sprd_shub.c | 75 +++++++++++++++++++++---
+ drivers/remoteproc/sprd_pmsys.c          | 47 +++++++++++++--
+ drivers/remoteproc/sprd_wcn.c            | 13 +++-
+ drivers/rpmsg/sprd_sipc_core.c           | 68 ++++++++++++++++++++-
+ drivers/rpmsg/sprd_sipc_sbuf.c           | 12 ++--
+ 7 files changed, 199 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/gnss/sprd.c b/drivers/gnss/sprd.c
+index 45699a2c6..ec5ca6b01 100644
+--- a/drivers/gnss/sprd.c
++++ b/drivers/gnss/sprd.c
+@@ -117,7 +117,7 @@ static int sprd_gnss_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 		case SPRD_MSG_RX_HEADER:
+ 			xlen = sizeof(struct sprd_msg_hdr) - priv->rx_pos;
+ 			memcpy((u8 *)&priv->rx_hdr + priv->rx_pos,
+-			       buf, min(xlen, len));
++			       buf, min_t(unsigned int, xlen, len));
+ 
+ 			if (xlen > len) {
+ 				priv->rx_pos += len;
+@@ -137,7 +137,7 @@ static int sprd_gnss_rpmsg_callback(struct rpmsg_device *rpdev, void *data,
+ 			xlen = be16_to_cpu(priv->rx_hdr.length) - priv->rx_pos;
+ 
+ 			if (be16_to_cpu(priv->rx_hdr.type) == SPRD_GNSS_EVT_NMEA)
+-				gnss_insert_raw(gdev, buf, min(xlen, len));
++				gnss_insert_raw(gdev, buf, min_t(unsigned int, xlen, len));
+ 
+ 			if (xlen > len) {
+ 				priv->rx_pos += len;
+diff --git a/drivers/iio/accel/sprd_shub_accel.c b/drivers/iio/accel/sprd_shub_accel.c
+index c2f0e7b2f..a6e2f5002 100644
+--- a/drivers/iio/accel/sprd_shub_accel.c
++++ b/drivers/iio/accel/sprd_shub_accel.c
+@@ -138,6 +138,7 @@ static int sprd_shub_accel_probe(struct platform_device *pdev)
+ 	priv = iio_priv(iio_dev);
+ 	priv->sensor = *(struct sprd_shub_sensor **)pdev->dev.platform_data;
+ 	priv->process = sprd_shub_process_xyz;
++	priv->freq_idx = 3;
+ 
+ 	iio_dev->name = "sprd-shub-accel";
+ 	iio_dev->info = &shub_accel_iio_info;
+diff --git a/drivers/iio/common/sprd_shub/sprd_shub.c b/drivers/iio/common/sprd_shub/sprd_shub.c
+index 1c6ec7025..6731b6200 100644
+--- a/drivers/iio/common/sprd_shub/sprd_shub.c
++++ b/drivers/iio/common/sprd_shub/sprd_shub.c
+@@ -8,6 +8,7 @@
+ #include <linux/iio/buffer.h>
+ #include <linux/iio/common/sprd_shub.h>
+ #include <linux/platform_device.h>
++#include <linux/of.h>
+ #include <linux/rpmsg.h>
+ #include <linux/unaligned.h>
+ 
+@@ -79,6 +80,7 @@ enum {
+ 	SHUB_CMD_SET_TIMESYNC = 0xc4,
+ 	SHUB_CMD_GET_CALIB_DATA = 0xc6,
+ 	SHUB_CMD_GET_FWVERSION = 0xcd,
++	SHUB_CMD_GET_SENSOR_COUNT = 0xcf,
+ };
+ 
+ enum shub_msg_rx_state {
+@@ -94,7 +96,11 @@ struct sprd_shub {
+ 	enum shub_msg_rx_state rx_state;
+ 	size_t rx_pos;
+ 	struct shub_msg_hdr rx_hdr;
+-	u8 rx_data[256];
++	u8 rx_data[14 * sizeof(struct shub_sensor_info)];
++	struct work_struct info_work;
++	bool p30;
++	bool count_requested;
++	bool info_requested;
+ 
+ 	struct delayed_work init_work;
+ 	spinlock_t lock;
+@@ -158,7 +164,7 @@ static void shub_sensor_register(struct work_struct *work)
+ 		dev_err(shub->dev, "failed to register %s: %pe\n", name, pdev);
+ 
+ 	spin_lock_irq(&shub->lock);
+-	sensor->pdev = pdev;
++	sensor->pdev = IS_ERR(pdev) ? NULL : pdev;
+ 	spin_unlock_irq(&shub->lock);
+ }
+ 
+@@ -190,9 +196,22 @@ static void shub_add_sensor(struct sprd_shub *shub, u8 sensor_id)
+ static void shub_handle_sensor_info(struct sprd_shub *shub)
+ {
+ 	struct shub_sensor_info *info = (void *)shub->rx_data;
+-	u8 sensor_id = le32_to_cpu(info->handle);
++	size_t len = be16_to_cpu(shub->rx_hdr.length);
++	unsigned int i;
+ 
+-	shub_add_sensor(shub, sensor_id);
++	if (!len || len > sizeof(shub->rx_data) || len % sizeof(*info)) {
++		dev_warn_ratelimited(shub->dev, "invalid sensor table size %zu\n", len);
++		return;
++	}
++	for (i = 0; i < len / sizeof(*info); i++) {
++		u32 id = le32_to_cpu(info[i].handle);
++
++		if (shub->p30)
++			dev_info(shub->dev, "sensor %.20s handle %u\n", info[i].model, id);
++		if (id < ARRAY_SIZE(shub_sensor_type_names) && shub_sensor_type_names[id] &&
++		    id != SHUB_ORIENTATION_SENSOR)
++			shub_add_sensor(shub, id);
++	}
+ }
+ 
+ static void shub_handle_data(struct sprd_shub *shub)
+@@ -231,6 +250,21 @@ static void shub_handle_msg(struct sprd_shub *shub)
+ 		shub_handle_data(shub);
+ 		break;
+ 
++	case SHUB_CMD_GET_SENSOR_COUNT: {
++		s32 count;
++
++		if (!shub->p30 || !READ_ONCE(shub->count_requested) || shub->info_requested ||
++		    be16_to_cpu(shub->rx_hdr.length) != sizeof(count))
++			break;
++		count = get_unaligned_le32(shub->rx_data);
++		dev_info(shub->dev, "P30 sensor count %d\n", count);
++		if (count > 0 && count <= 14) {
++			shub->info_requested = true;
++			schedule_work(&shub->info_work);
++		}
++		break;
++	}
++
+ 	case SHUB_CMD_GET_SENSOR_INFO:
+ 		shub_handle_sensor_info(shub);
+ 		break;
+@@ -578,11 +612,26 @@ void sprd_shub_process_single(struct iio_dev *iio_dev, void *data, u64 timestamp
+ }
+ EXPORT_SYMBOL_GPL(sprd_shub_process_single);
+ 
++static void shub_get_info(struct work_struct *work)
++{
++	struct sprd_shub *shub = container_of(work, struct sprd_shub, info_work);
++
++	shub_send_msg(shub, 0xff, SHUB_CMD_GET_SENSOR_INFO, NULL, 0);
++}
++
+ static void shub_initialize(struct work_struct *work)
+ {
+ 	struct sprd_shub *shub = container_of(to_delayed_work(work),
+ 					      struct sprd_shub, init_work);
+ 
++	if (shub->p30) {
++		if (!READ_ONCE(shub->count_requested)) {
++			WRITE_ONCE(shub->count_requested, true);
++			shub_send_msg(shub, 0xff, SHUB_CMD_GET_SENSOR_COUNT, NULL, 0);
++		}
++		return;
++	}
++
+ 	/*
+ 	 * This command makes the sensor hub send an info event for
+ 	 * each sensor, which we handle by registering the sensor.
+@@ -590,6 +639,8 @@ static void shub_initialize(struct work_struct *work)
+ 	shub_send_msg(shub, 0xff, SHUB_CMD_GET_SENSOR_INFO, NULL, 0);
+ }
+ 
++static void shub_rpmsg_remove(struct rpmsg_device *rpdev);
++
+ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
+ {
+ 	struct rpmsg_channel_info chinfo = {
+@@ -614,6 +665,8 @@ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	spin_lock_init(&shub->lock);
+ 	idr_init(&shub->sensors);
++	shub->p30 = of_machine_is_compatible("teclast,p30");
++	INIT_WORK(&shub->info_work, shub_get_info);
+ 	INIT_DELAYED_WORK(&shub->init_work, shub_initialize);
+ 
+ 	strscpy(chinfo.name, "shub_main", sizeof(chinfo.name));
+@@ -623,12 +676,16 @@ static int shub_rpmsg_probe(struct rpmsg_device *rpdev)
+ 
+ 	ret = shub_send_msg(shub, 0xff, SHUB_CMD_SET_TIMESYNC,
+ 			    &timesync, sizeof(timesync));
+-	if (ret)
++	if (ret) {
++		shub_rpmsg_remove(rpdev);
+ 		return ret;
++	}
+ 
+ 	ret = shub_send_msg(shub, 0xff, SHUB_CMD_GET_FWVERSION, NULL, 0);
+-	if (ret)
++	if (ret) {
++		shub_rpmsg_remove(rpdev);
+ 		return ret;
++	}
+ 
+ 	/*
+ 	 * Register virtual sensors.
+@@ -648,10 +705,13 @@ static void shub_rpmsg_remove(struct rpmsg_device *rpdev)
+ 	int sensor_id;
+ 
+ 	rpmsg_destroy_ept(shub->ept);
++	cancel_delayed_work_sync(&shub->init_work);
++	cancel_work_sync(&shub->info_work);
+ 
+ 	idr_for_each_entry(&shub->sensors, sensor, sensor_id) {
+ 		cancel_work_sync(&sensor->reg_work);
+-		platform_device_unregister(sensor->pdev);
++		if (sensor->pdev)
++			platform_device_unregister(sensor->pdev);
+ 		kfree(sensor);
+ 	}
+ 	idr_destroy(&shub->sensors);
+@@ -668,6 +728,7 @@ static struct rpmsg_driver shub_rpmsg_driver = {
+ 	.remove = shub_rpmsg_remove,
+ 	.drv = {
+ 		.name = "sprd-shub",
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+ 		.of_match_table = shub_of_match,
+ 	},
+ };
+diff --git a/drivers/remoteproc/sprd_pmsys.c b/drivers/remoteproc/sprd_pmsys.c
+index 9685684d2..79e3d9528 100644
+--- a/drivers/remoteproc/sprd_pmsys.c
++++ b/drivers/remoteproc/sprd_pmsys.c
+@@ -7,12 +7,17 @@
+ #include <linux/module.h>
+ #include <linux/of_reserved_mem.h>
+ #include <linux/platform_device.h>
++#include <linux/delay.h>
+ #include <linux/regmap.h>
+ #include <linux/remoteproc.h>
+ #include <linux/reset.h>
+ 
+ #include "sprd_common.h"
+ 
++/* When Trusty kernelbootcp manages CM4 reset/verify, skip EL1 reset writes. */
++static bool p30_trusty;
++module_param(p30_trusty, bool, 0600);
++
+ struct sprd_pmsys_info {
+ 	u32 corereset_reg;
+ 	u32 corereset_mask;
+@@ -61,6 +66,7 @@ static int sprd_pmsys_load(struct rproc *rproc, const struct firmware *fw)
+ 	}
+ 
+ 	memcpy(mem, fw->data, fw->size);
++	wmb();
+ 
+ out_release:
+ 	release_firmware(fw);
+@@ -78,17 +84,49 @@ static int sprd_pmsys_start(struct rproc *rproc)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* start processor */
+-	regmap_clear_bits(p->aon_apb_regs, p->info->corereset_reg,
++	if (p30_trusty) {
++		dev_info(p->dev, "CM4 start deferred to Trusty kernelbootcp\n");
++		return 0;
++	}
++	/* Allow the reset domain to settle before releasing CM4. */
++	msleep(50);
++	ret = regmap_clear_bits(p->aon_apb_regs, p->info->corereset_reg,
+ 			  p->info->corereset_mask);
+-
+-	return 0;
++	if (!ret) {
++		unsigned int val;
++
++		ret = regmap_read(p->aon_apb_regs, p->info->corereset_reg, &val);
++		if (!ret)
++			dev_info(p->dev, "CM4 reset after release: %#x\n", val);
++		/* UMS9230 AON APB uses a +0x2000 clear window for resets.
++		 * Only retry the same reset bit if the ordinary RMW did not stick. */
++		if (!ret && (val & p->info->corereset_mask) &&
++		    of_device_is_compatible(p->dev->of_node, "sprd,ums9230-pmsys"))
++			ret = regmap_write(p->aon_apb_regs,
++					   p->info->corereset_reg + 0x2000,
++					   p->info->corereset_mask);
++		msleep(50);
++		if (!ret)
++			ret = regmap_read(p->aon_apb_regs, p->info->corereset_reg, &val);
++		if (!ret && (val & p->info->corereset_mask))
++			ret = -EIO;
++	}
++	if (ret) {
++		dev_err(p->dev, "CM4 reset release failed: %d\n", ret);
++		regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
++				p->info->corereset_mask);
++		reset_control_assert(p->reset);
++	}
++	return ret;
+ }
+ 
+ static int sprd_pmsys_stop(struct rproc *rproc)
+ {
+ 	struct sprd_pmsys *p = rproc->priv;
+ 
++	if (p30_trusty)
++		return 0;
++
+ 	/* stop processor */
+ 	regmap_set_bits(p->aon_apb_regs, p->info->corereset_reg,
+ 			p->info->corereset_mask);
+@@ -195,6 +233,7 @@ static int sprd_pmsys_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	rproc->auto_boot = false;
+ 	ret = devm_rproc_add(dev, rproc);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to add rproc\n");
+diff --git a/drivers/remoteproc/sprd_wcn.c b/drivers/remoteproc/sprd_wcn.c
+index dd6168f48..0200d9da8 100644
+--- a/drivers/remoteproc/sprd_wcn.c
++++ b/drivers/remoteproc/sprd_wcn.c
+@@ -25,6 +25,8 @@ struct sprd_wcn_subsys_info {
+ 	u32 deep_sleep_reg;
+ 	u32 deep_sleep_mask;
+ 	u32 boot_sel_reg;
++	u32 boot_sel_mask;
++	u32 boot_sel_val;
+ };
+ 
+ struct sprd_wcn_info {
+@@ -171,6 +173,9 @@ static int sprd_wcn_poll_boot_status(struct sprd_wcn_proc *wp)
+ 		msleep(20);
+ 	}
+ 
++	if (ret)
++		dev_err(wp->dev, "boot poll timeout: init_status=0x%08x (want 0x%08x)\n",
++			init_status, wp->info->init_status_boot_magic);
+ 	return ret;
+ }
+ 
+@@ -218,7 +223,7 @@ static int sprd_wcn_start(struct rproc *rproc)
+ 	msleep(20);
+ 	/* select boot from dram */
+ 	regmap_update_bits(wp->wcn_ahb_regs, wp->info->boot_sel_reg,
+-			   0x3ffffff, 0x3000000 |
++			   wp->info->boot_sel_mask, wp->info->boot_sel_val |
+ 			   (u32)(wp->mem_base - wcn->info->dram_offset));
+ 	/* write shared memory address */
+ 	regmap_write(wcn->wcn_aon_ahb_regs, wp->info->sync_addr_reg,
+@@ -555,6 +560,8 @@ static const struct sprd_wcn_info ums9230_wcn_info = {
+ 
+ 		/* wcn-btwf-ahb */
+ 		.boot_sel_reg = 0x0410,
++		.boot_sel_mask = 0x3ffffff,
++		.boot_sel_val = 0x3000000,
+ 	},
+ 
+ 	.gnss = {
+@@ -568,10 +575,12 @@ static const struct sprd_wcn_info ums9230_wcn_info = {
+ 
+ 		/* wcn-aon-apb */
+ 		.deep_sleep_reg = 0x00c8,
+-		.deep_sleep_mask = BIT(12) | BIT(3),
++		.deep_sleep_mask = 0x100f,
+ 
+ 		/* wcn-gnss-ahb */
+ 		.boot_sel_reg = 0x0404,
++		.boot_sel_mask = 0x1ffffff,
++		.boot_sel_val = 0x1000000,
+ 	},
+ };
+ 
+diff --git a/drivers/rpmsg/sprd_sipc_core.c b/drivers/rpmsg/sprd_sipc_core.c
+index f14061e81..0144d37be 100644
+--- a/drivers/rpmsg/sprd_sipc_core.c
++++ b/drivers/rpmsg/sprd_sipc_core.c
+@@ -36,6 +36,9 @@ struct sprd_sipc {
+ 	spinlock_t queue_lock;
+ 	struct list_head queue;
+ 	bool tx_in_progress;
++	bool p30_pmsys;
++	atomic_t p30_rx_count;
++	atomic_t p30_open_sent;
+ };
+ 
+ int __sipc_send(struct sprd_sipc *sipc, u8 channel, u8 type, u16 cmd, u32 value)
+@@ -194,6 +197,9 @@ static void sipc_rx_callback(struct mbox_client *mbox_client, void *msg_data)
+ 	struct sipc_channel *channel;
+ 
+ 	channel = xa_load(&sipc->channels, msg->channel);
++	if (sipc->p30_pmsys && atomic_inc_return(&sipc->p30_rx_count) <= 16)
++		dev_info(&sipc->dev, "P30 SIPC rx ch=%u type=%u cmd=%04x known=%d\n",
++			 msg->channel, msg->type, msg->cmd, !!channel);
+ 
+ 	if (msg->type == SMSG_TYPE_OPEN) {
+ 		dev_dbg(&sipc->dev, "remote side is opening channel %d\n", msg->channel);
+@@ -202,7 +208,9 @@ static void sipc_rx_callback(struct mbox_client *mbox_client, void *msg_data)
+ 			if (!test_and_set_bit(SIPC_REMOTE_OPEN, &channel->state))
+ 				queue_work(sipc->wq, &channel->state_work);
+ 
+-			sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
++			if (!sipc->p30_pmsys || msg->channel != 4 ||
++			    atomic_cmpxchg(&sipc->p30_open_sent, 1, 2) != 1)
++				sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
+ 		}
+ 	} else if (msg->type == SMSG_TYPE_CLOSE) {
+ 		dev_dbg(&sipc->dev, "remote side is closing channel %d\n", msg->channel);
+@@ -222,6 +230,11 @@ static void sipc_tx_done(struct mbox_client *mbox_client, void *msg_data, int r)
+ 		container_of(mbox_client, struct sprd_sipc, mbox_client);
+ 	struct sipc_msg *msg = msg_data;
+ 
++	if (sipc->p30_pmsys && msg->channel == 4 &&
++	    (msg->type == SMSG_TYPE_OPEN || msg->type == SMSG_TYPE_DONE))
++		dev_info(&sipc->dev, "P30 SIPC tx_done ch=4 type=%u cmd=%04x status=%d\n",
++			 msg->type, msg->cmd, r);
++
+ 	if (r)
+ 		dev_warn(mbox_client->dev, "message on channel %d was not delivered: %d\n",
+ 			 msg->channel, r);
+@@ -354,6 +367,48 @@ static ssize_t rpmsg_name_show(struct device *dev, struct device_attribute *attr
+ }
+ static DEVICE_ATTR_RO(rpmsg_name);
+ 
++static ssize_t p30_shub_open_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
++	struct sipc_channel *channel;
++	int ret;
++
++	bool recover = sysfs_streq(buf, "recover");
++	bool recover7 = sysfs_streq(buf, "recover7");
++	u8 ch_id = recover7 ? 7 : 4;
++	const char *want = recover7 ? "pm_gnss" : "pm_shub";
++
++	if (!recover && !recover7 && !sysfs_streq(buf, "open"))
++		return -EINVAL;
++	channel = xa_load(&sipc->channels, ch_id);
++	if (!channel || !channel->ops || !channel->name ||
++	    strcmp(channel->name, want))
++		return -ENODEV;
++	if (recover7) {
++		if (completion_done(&channel->remote_init) ||
++		    test_bit(SIPC_FORCE_CLOSE, &channel->state))
++			return -EALREADY;
++		ret = sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
++		dev_info(dev, "P30 SIPC active OPEN ch=7 enqueue=%d\n", ret);
++		return ret ? ret : count;
++	}
++	if (completion_done(&channel->remote_init) ||
++	    !!test_bit(SIPC_REMOTE_OPEN, &channel->state) != recover ||
++	    !!test_bit(SIPC_OPEN, &channel->state) != recover ||
++	    test_bit(SIPC_FORCE_CLOSE, &channel->state) ||
++	    atomic_cmpxchg(&sipc->p30_open_sent, 0, 1))
++		return -EALREADY;
++
++	ret = sipc_send(channel, SMSG_TYPE_OPEN, SMSG_OPEN_MAGIC, 0);
++	dev_info(dev, "P30 SIPC active OPEN ch=4 enqueue=%d\n", ret);
++	if (ret)
++		return ret;
++	return count;
++}
++static DEVICE_ATTR_WO(p30_shub_open);
++
+ static struct attribute *sprd_sipc_attrs[] = {
+ 	&dev_attr_rpmsg_name.attr,
+ 	NULL
+@@ -384,6 +439,10 @@ struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *
+ 	dev->parent = parent;
+ 	dev->release = sprd_sipc_release;
+ 	dev->of_node = node;
++	sipc->p30_pmsys = of_machine_is_compatible("teclast,p30") &&
++		of_device_is_compatible(node->parent, "sprd,ums9230-pmsys");
++	atomic_set(&sipc->p30_rx_count, 0);
++	atomic_set(&sipc->p30_open_sent, 0);
+ 	dev->groups = sprd_sipc_groups;
+ 	dev->coherent_dma_mask = DMA_BIT_MASK(32);
+ 	dev->dma_mask = &dev->coherent_dma_mask;
+@@ -443,6 +502,11 @@ struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *
+ 		goto depopulate;
+ 	}
+ 
++	if (sipc->p30_pmsys) {
++		ret = device_create_file(dev, &dev_attr_p30_shub_open);
++		if (ret)
++			dev_warn(dev, "P30 SIPC diagnostic unavailable: %d\n", ret);
++	}
+ 	return sipc;
+ 
+ depopulate:
+@@ -455,6 +519,8 @@ EXPORT_SYMBOL_GPL(sprd_sipc_register);
+ 
+ void sprd_sipc_unregister(struct sprd_sipc *sipc)
+ {
++	if (sipc->p30_pmsys)
++		device_remove_file(&sipc->dev, &dev_attr_p30_shub_open);
+ 	sipc_depopulate(sipc);
+ 	device_unregister(&sipc->dev);
+ }
+diff --git a/drivers/rpmsg/sprd_sipc_sbuf.c b/drivers/rpmsg/sprd_sipc_sbuf.c
+index 6a654c4be..b6a7e5c70 100644
+--- a/drivers/rpmsg/sprd_sipc_sbuf.c
++++ b/drivers/rpmsg/sprd_sipc_sbuf.c
+@@ -291,16 +291,16 @@ static bool sipc_sbuf_try_rx(struct sipc_sbuf *sbuf, struct sipc_sbuf_device *sd
+ static struct rpmsg_endpoint *
+ __sipc_sbuf_create_ept(struct sipc_sbuf *sbuf, struct rpmsg_device *rpdev,
+ 		       rpmsg_rx_cb_t cb, void *priv,
+-		       struct rpmsg_channel_info *chinfo)
++		       struct rpmsg_channel_info *chinfo, struct sipc_sbuf_device *direct)
+ {
+ 	struct rpmsg_driver *rpdrv = to_rpmsg_driver(rpdev->dev.driver);
+-	struct sipc_sbuf_device *sdev = NULL, *sd;
++	struct sipc_sbuf_device *sdev = direct, *sd;
+ 	struct rpmsg_endpoint *ept;
+ 	unsigned long flags;
+ 	int id;
+ 
+ 	rcu_read_lock();
+-	for (id = 0; id < sbuf->num_buffers; id++) {
++	for (id = 0; !sdev && id < sbuf->num_buffers; id++) {
+ 		sd = rcu_dereference(sbuf->buffers[id].sdev);
+ 		if (!sd)
+ 			continue;
+@@ -369,7 +369,9 @@ sipc_sbuf_create_ept(struct rpmsg_device *rpdev,
+ {
+ 	struct sipc_sbuf_device *sdev = rpdev_to_sbuf_device(rpdev);
+ 
+-	return __sipc_sbuf_create_ept(sdev->sbuf, rpdev, cb, priv, &chinfo);
++	return __sipc_sbuf_create_ept(sdev->sbuf, rpdev, cb, priv, &chinfo,
++				      (chinfo.src == rpdev->src ||
++				       !strncmp(chinfo.name, rpdev->id.name, RPMSG_NAME_SIZE)) ? sdev : NULL);
+ }
+ 
+ static int sipc_sbuf_announce_create(struct rpmsg_device *rpdev)
+@@ -396,7 +398,7 @@ sipc_sbuf_ctrl_create_ept(struct rpmsg_device *rpdev,
+ 	struct sipc_sbuf *sbuf =
+ 		container_of(rpdev->dev.parent, struct sipc_sbuf, dev);
+ 
+-	return __sipc_sbuf_create_ept(sbuf, rpdev, cb, priv, &chinfo);
++	return __sipc_sbuf_create_ept(sbuf, rpdev, cb, priv, &chinfo, NULL);
+ }
+ 
+ static const struct rpmsg_device_ops sipc_sbuf_ctrldev_ops = {
+-- 
+2.56.0
+

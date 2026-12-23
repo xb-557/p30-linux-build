@@ -1,0 +1,110 @@
+#!/bin/busybox sh
+# Teclast P30 (P5Y6 / UMS9230) multi-distro & multi-filesystem built-in initramfs.
+# Supports F2FS (Arch Linux ARM target), ext4 (Debian bringup & QEMU selftest), and Btrfs.
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+fail() { echo "P30_DEB1_FAILED $1" | tee /dev/kmsg; sleep 3; reboot -f; exit 1; }
+
+dt=/sys/firmware/devicetree/base
+if grep -aq 'teclast,p30' "$dt/compatible"; then
+    mode=p30
+    disk=/dev/mmcblk0p76
+    grep -aq 'sprdboot.slot_suffix=_b' "$dt/chosen/bootargs" || fail slot
+elif [ -d /sys/firmware/devicetree/base ] && grep -aq 'linux,dummy-virt' "$dt/compatible"; then
+    mode=qemu
+    disk=/dev/vda
+else
+    fail board
+fi
+
+n=0
+while [ ! -b "$disk" ] && [ "$n" -lt 120 ]; do usleep 100000; n=$((n+1)); done
+[ -b "$disk" ] || fail disk
+
+b=/sys/class/block/${disk##*/}
+if [ "$mode" = p30 ]; then
+    # Strict partition guard: only ever touch the dedicated 'linux' partition.
+    grep -qx PARTNAME=linux "$b/uevent" || fail label
+    [ "$(cat "$b/start")" = 98320384 ] && [ "$(cat "$b/size")" = 145952768 ] || fail geometry
+fi
+
+# Detect root filesystem by on-disk superblock magic.
+fstype=""
+f2fs_magic=$(dd if="$disk" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 | tr -d ' [:space:]')
+ext_magic=$(dd if="$disk" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d ' [:space:]')
+
+if [ "$f2fs_magic" = 1020f5f2 ]; then
+    fstype=f2fs
+elif [ "$ext_magic" = 53ef ]; then
+    fstype=ext4
+else
+    btrfs_magic=$(dd if="$disk" bs=64 skip=1025 count=1 2>/dev/null | dd bs=1 count=8 2>/dev/null | tr -d '\0')
+    if [ "$btrfs_magic" = "_BHRfS_M" ]; then
+        fstype=btrfs
+    else
+        fail fstype
+    fi
+fi
+
+mkdir /newroot
+case "$fstype" in
+    f2fs)
+        # Pure read-only inspection first (norecovery prevents writes on ro inspect)
+        ro_opts="ro,norecovery"
+        ;;
+    ext4)
+        if [ "$mode" = p30 ]; then
+            ro_opts="ro,errors=remount-ro"
+        else
+            ro_opts="ro,noload"
+        fi
+        ;;
+    btrfs)
+        ro_opts="ro"
+        ;;
+esac
+
+mount -t "$fstype" -o "$ro_opts" "$disk" /newroot || fail mount
+[ -s /newroot/etc/os-release ] || fail release
+[ -x /newroot/bin/sh ] || fail shell
+
+# Systemd root (Arch Linux ARM / Debian / Fedora): switch directly to PID 1.
+if [ -x /newroot/usr/lib/systemd/systemd ] && [ -e /newroot/etc/systemd/system ]; then
+    rw_ok=0
+    if [ "$fstype" = f2fs ]; then
+        umount /newroot || fail umount
+        if mount -t f2fs -o rw,lazytime,compress_algorithm=zstd,compress_chksum,atgc,gc_merge "$disk" /newroot || \
+           mount -t f2fs -o rw,lazytime "$disk" /newroot || \
+           mount -t f2fs -o rw "$disk" /newroot; then
+            rw_ok=1
+        fi
+    else
+        if mount -o remount,rw /newroot; then
+            rw_ok=1
+        fi
+    fi
+    if [ "$rw_ok" = 1 ]; then
+        mount -t tmpfs -o mode=0755 tmpfs /newroot/run || fail run
+        mount --move /sys /newroot/sys || fail sys
+        mount --move /proc /newroot/proc || fail proc
+        mount --move /dev /newroot/dev || fail dev
+        if [ -x /newroot/sbin/init ]; then
+            exec switch_root /newroot /sbin/init
+        fi
+        exec switch_root /newroot /usr/lib/systemd/systemd
+    fi
+fi
+
+# Fallback rescue / QEMU self-test path
+mount -t tmpfs -o mode=0755 tmpfs /newroot/run || fail run
+mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /newroot/tmp || fail tmp
+mkdir /newroot/run/bin
+cp /bin/busybox /newroot/run/bin/ || fail busybox
+cp /bin/p30-desktop /p30-init /p30-net.sh /p30-graphics.sh /newroot/run/ || fail ui
+mount --move /sys /newroot/sys || fail sys
+mount --move /proc /newroot/proc || fail proc
+mount --move /dev /newroot/dev || fail dev
+exec switch_root /newroot /run/p30-init "$mode"

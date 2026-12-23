@@ -1,0 +1,101 @@
+From 6a65f9a302092be6733cb5cc0e73a0b4eae04af7 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 15:45:08 +0800
+Subject: [PATCH 39/61] wifi: sc23xx: initialize OPEN flags and support P30 AP
+ client limit trials
+
+---
+ drivers/net/wireless/unisoc/cmd.c      | 43 +++++++++++++++++++++++++-
+ drivers/net/wireless/unisoc/protocol.h |  1 +
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 9b777708a..518543eaa 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -194,7 +194,8 @@ int sc23xx_cmd_open(struct sc23xx_vif *vif, const u8 *mac_addr)
+ 	if (!skb)
+ 		return -ENOMEM;
+ 
+-	req = skb_put(skb, sizeof(*req));
++	/* Stock OPEN initializes byte 1 to zero for normal operation. */
++	req = skb_put_zero(skb, sizeof(*req));
+ 	req->mode = vif->mode;
+ 	memcpy(req->mac, mac_addr, ETH_ALEN);
+ 
+@@ -1010,6 +1011,9 @@ int sc23xx_get_fw_info(struct sc23xx_dev *sdev)
+ 		wiphy_dbg(sdev->wiphy, "AP SME is supported\n");
+ 		sdev->wiphy->flags |= WIPHY_FLAG_HAVE_AP_SME;
+ 		sdev->wiphy->ap_sme_capa = 1;
++		if (of_machine_is_compatible("teclast,p30"))
++			sdev->wiphy->max_ap_assoc_sta =
++				min_t(u16, info_1->max_ap_assoc_sta, SC23XX_STA_IDX_NUM);
+ 	}
+ 
+ 	if ((fw_capa & SC23XX_CAPA_PMK_OKC_OFFLOAD) &&
+@@ -1470,6 +1474,34 @@ static int sc23xx_ap_extra(struct sc23xx_vif *vif,
+ 	return ret;
+ }
+ 
++/* SC2355 Android sc2355_set_max_clients_allowed: four-byte LE count.
++ * Keep opt-in until the P30 firmware has been tested across AP restarts.
++ */
++static bool p30_limit_clients;
++module_param(p30_limit_clients, bool, 0600);
++MODULE_PARM_DESC(p30_limit_clients, "Set P30 client limit before AP start");
++
++static int sc23xx_p30_ap_limit(struct sc23xx_vif *vif)
++{
++	struct wiphy *wiphy = vif->sdev->wiphy;
++	struct sk_buff *skb;
++	u32 limit = wiphy->max_ap_assoc_sta;
++	int ret;
++
++	if (!READ_ONCE(p30_limit_clients) || !of_machine_is_compatible("teclast,p30"))
++		return 0;
++
++	/* An unspecified capability is not a request to deny all clients. */
++	limit = limit ? min(limit, 8U) : 1;
++	skb = sc23xx_cmd_alloc_skb(CMD_SET_MAX_CLIENTS, sizeof(__le32), vif->idx);
++	if (!skb)
++		return -ENOMEM;
++	put_unaligned_le32(limit, skb_put(skb, sizeof(__le32)));
++	ret = sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	netdev_info(vif->wdev.netdev, "AP max clients=%u result=%d\n", limit, ret);
++	return ret;
++}
++
+ int sc23xx_start_ap(struct wiphy *wiphy, struct net_device *dev,
+ 		    struct cfg80211_ap_settings *s)
+ {
+@@ -1505,6 +1537,15 @@ int sc23xx_start_ap(struct wiphy *wiphy, struct net_device *dev,
+ 	      (add_ds ? 3 : 0) + b->tail_len;
+ 	if (len > 1500)
+ 		return -EMSGSIZE;
++	netdev_info(dev, "AP ctx=%u capacity=%u head=%zu tail=%zu ds_added=%d bssid_match=%d sa_match=%d\n",
++		    vif->idx, wiphy->max_ap_assoc_sta, b->head_len, b->tail_len, add_ds,
++		    ether_addr_equal_unaligned(b->head + offsetof(struct ieee80211_mgmt, bssid),
++					       dev->dev_addr),
++		    ether_addr_equal_unaligned(b->head + offsetof(struct ieee80211_mgmt, sa),
++					       dev->dev_addr));
++	ret = sc23xx_p30_ap_limit(vif);
++	if (ret)
++		return ret;
+ 	ret = sc23xx_ap_extra(vif, b);
+ 	if (ret)
+ 		return ret;
+diff --git a/drivers/net/wireless/unisoc/protocol.h b/drivers/net/wireless/unisoc/protocol.h
+index 3ab3c02ba..1e4f5d19b 100644
+--- a/drivers/net/wireless/unisoc/protocol.h
++++ b/drivers/net/wireless/unisoc/protocol.h
+@@ -162,6 +162,7 @@ enum {
+ 	CMD_ADDBA_REQ = 0x28,
+ 	CMD_SET_MAC = 0x40,
+ 	CMD_BA = 0x44,
++	CMD_SET_MAX_CLIENTS = 0x47,
+ 	CMD_TX_DATA = 0x48,
+ 	CMD_DOWNLOAD_INI = 0x4c,
+ 
+-- 
+2.56.0
+

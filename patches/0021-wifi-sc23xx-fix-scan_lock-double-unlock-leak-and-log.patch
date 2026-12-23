@@ -1,0 +1,51 @@
+From 8f8c296022fed1ca637ffeb9443855bbb6b4440a Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 22:48:49 +0800
+Subject: [PATCH 21/61] wifi: sc23xx: fix scan_lock double-unlock/leak and log
+ failed CMD_SCAN args
+
+---
+ drivers/net/wireless/unisoc/cmd.c  | 9 ++++++++-
+ drivers/net/wireless/unisoc/main.c | 6 ++++--
+ 2 files changed, 12 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 539d7cb83..9b048b9be 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -522,7 +522,14 @@ int sc23xx_cmd_scan(struct sc23xx_vif *vif,
+ 	for (i = 0; i < n_chns_5g; i++)
+ 		put_unaligned_le16(chns_5g[i], skb_put(skb, 2));
+ 
+-	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	{
++		int ret = sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++		if (ret)
++			wiphy_warn(vif->sdev->wiphy,
++				   "scan cmd failed (%d): n_ssids=%d ssids_len=%u ch2g=0x%x n_5g=%u state=%d\n",
++				   ret, request->n_ssids, ssids_len, chn_2g_mask, n_chns_5g, vif->state);
++		return ret;
++	}
+ }
+ 
+ int sc23xx_cmd_abort_scan(struct sc23xx_vif *vif)
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+index 8213b38ca..13c27093e 100644
+--- a/drivers/net/wireless/unisoc/main.c
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -173,8 +173,10 @@ static int sc23xx_scan(struct wiphy *wiphy, struct cfg80211_scan_request *reques
+ 	if (request->ie_len > 0) {
+ 		ret = sc23xx_cmd_set_probe_req_ie(vif, request->ie,
+ 						  request->ie_len);
+-		if (ret)
+-			goto err_out;
++		if (ret) {
++			sc23xx_notify_scan_done(vif, true);
++			return ret;
++		}
+ 	}
+ 
+ 	ret = sc23xx_cmd_scan(vif, request);
+-- 
+2.56.0
+

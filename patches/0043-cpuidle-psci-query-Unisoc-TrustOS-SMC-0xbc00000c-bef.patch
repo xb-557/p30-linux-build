@@ -1,0 +1,84 @@
+From 47bb237166d7abe83f5a10df4de9de00267f1dd4 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 17:19:37 +0800
+Subject: [PATCH 43/61] cpuidle: psci: query Unisoc TrustOS SMC 0xbc00000c
+ before deep idle on P30
+
+---
+ drivers/cpuidle/cpuidle-psci.c | 32 ++++++++++++++++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index 0d6ab54ec..01142c193 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -8,6 +8,7 @@
+ 
+ #define pr_fmt(fmt) "CPUidle PSCI: " fmt
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/cpuhotplug.h>
+ #include <linux/cpu_cooling.h>
+ #include <linux/cpuidle.h>
+@@ -45,6 +46,27 @@ struct psci_cpuidle_domain_state {
+ static DEFINE_PER_CPU_READ_MOSTLY(struct psci_cpuidle_data, psci_cpuidle_data);
+ static DEFINE_PER_CPU(struct psci_cpuidle_domain_state, psci_domain_state);
+ static bool psci_cpuidle_use_syscore;
++static bool p30_trusty_psci_guard;
++
++/*
++ * Unisoc TrustOS (v2.1.1 on Teclast P30) does not save/restore CNTPS across
++ * PSCI CPU_SUSPEND. Stock Android's trusty-pm.ko queries fastcall SMC
++ * 0xbc00000c(cpu) before deep idle: TrustOS returns 0 if timer_queues[cpu]
++ * is non-empty (must stay in WFI) and 1 if empty (safe to power down).
++ */
++#define P30_SMC_FC_TRUSTY_CHECK_SUSPEND	0xbc00000cU
++
++static __cpuidle bool p30_trusty_deny_suspend(void)
++{
++	struct arm_smccc_res res;
++
++	if (!p30_trusty_psci_guard)
++		return false;
++
++	arm_smccc_smc(P30_SMC_FC_TRUSTY_CHECK_SUSPEND, smp_processor_id(),
++		      0, 0, 0, 0, 0, 0, &res);
++	return res.a0 == 0;
++}
+ 
+ void psci_set_domain_state(struct generic_pm_domain *pd, unsigned int state_idx,
+ 			   u32 state)
+@@ -72,6 +94,11 @@ static __cpuidle int __psci_enter_domain_idle_state(struct cpuidle_device *dev,
+ 	u32 state = states[idx];
+ 	int ret;
+ 
++	if (idx > 0 && p30_trusty_deny_suspend()) {
++		cpu_do_idle();
++		return 0;
++	}
++
+ 	ret = cpu_pm_enter();
+ 	if (ret)
+ 		return -1;
+@@ -220,6 +247,9 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
+ {
+ 	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
+ 
++	if (idx > 0 && p30_trusty_deny_suspend())
++		idx = 0;
++
+ 	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
+ }
+ 
+@@ -440,6 +470,8 @@ static int psci_cpuidle_probe(struct faux_device *fdev)
+ 	struct cpuidle_driver *drv;
+ 	struct cpuidle_device *dev;
+ 
++	p30_trusty_psci_guard = of_machine_is_compatible("teclast,p30");
++
+ 	for_each_present_cpu(cpu) {
+ 		ret = psci_idle_init_cpu(&fdev->dev, cpu);
+ 		if (ret)
+-- 
+2.56.0
+

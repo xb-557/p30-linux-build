@@ -1,0 +1,40 @@
+From 06a306cd313bb59ad447f1f79831065cbd9e905b Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 12:09:50 +0800
+Subject: [PATCH 28/61] power: supply: sc27xx: query P30 BQ25601 CV directly
+
+---
+ drivers/power/supply/sc27xx_fuel_gauge.c | 15 +++++++++------
+ 1 file changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index 6b2e3d20f..1c2a6d2a0 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -671,14 +671,17 @@ static int sc27xx_fgu_get_property(struct power_supply *psy,
+ 		break;
+ 
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+-		/* On P30 charge-vol samples VBUS, not the CV setpoint.
+-		 * Report the BQ25601 setting through the DT supplier link.
+-		 */
++		/* P30 charge-vol measures the input, not the CV setpoint. */
+ 		if (of_machine_is_compatible("teclast,p30")) {
+-			ret = power_supply_get_property_from_supplier(data->battery,
+-					POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, val);
+-			if (ret)
++			struct power_supply *charger;
++
++			charger = power_supply_get_by_name("bq256xx-charger");
++			if (!charger) {
++				ret = -ENODATA;
+ 				goto error;
++			}
++			ret = power_supply_get_property(charger, psp, val);
++			power_supply_put(charger);
+ 			break;
+ 		}
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,352 @@
+From f5de6dd1cb9773a2aca1f7332d47d61449ca473f Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 17:19:37 +0800
+Subject: [PATCH 42/61] mmc: sdhci-sprd: preserve PHY DLL across runtime
+ resume, fix tuning and lock Auto-CMD23
+
+---
+ drivers/mmc/host/sdhci-sprd.c | 230 ++++++++++++++++++++++++++--------
+ 1 file changed, 175 insertions(+), 55 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-sprd.c b/drivers/mmc/host/sdhci-sprd.c
+index 78b19a5fb..1fd207853 100644
+--- a/drivers/mmc/host/sdhci-sprd.c
++++ b/drivers/mmc/host/sdhci-sprd.c
+@@ -289,14 +289,75 @@ static void sdhci_sprd_enable_phy_dll(struct sdhci_host *host)
+ 	}
+ }
+ 
++static void sdhci_sprd_clk_autogate(struct sdhci_host *host, bool enable)
++{
++	u32 val, mask;
++
++	val = sdhci_readl(host, SDHCI_SPRD_REG_32_BUSY_POSI);
++	mask = SDHCI_SPRD_BIT_OUTR_CLK_AUTO_EN | SDHCI_SPRD_BIT_INNR_CLK_AUTO_EN;
++	if (enable) {
++		if ((val & mask) != mask)
++			sdhci_writel(host, val | mask, SDHCI_SPRD_REG_32_BUSY_POSI);
++	} else if (val & mask) {
++		sdhci_writel(host, val & ~mask, SDHCI_SPRD_REG_32_BUSY_POSI);
++	}
++}
++
++static void sdhci_sprd_disable_phy_dll(struct sdhci_host *host)
++{
++	u32 mask = SDHCI_SPRD_DLL_EN | SDHCI_SPRD_DLL_ALL_CPST_EN;
++	u32 tmp = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_CFG);
++
++	if (tmp & mask) {
++		tmp &= ~mask;
++		sdhci_writel(host, tmp, SDHCI_SPRD_REG_32_DLL_CFG);
++	}
++}
++
++static bool sdhci_sprd_needs_phy_dll(struct sdhci_host *host, unsigned int clock)
++{
++	u16 uhs;
++
++	if (clock <= SDHCI_SPRD_PHY_DLL_CLK)
++		return false;
++
++	uhs = sdhci_readw(host, SDHCI_HOST_CONTROL2) & SDHCI_CTRL_UHS_MASK;
++	if (uhs == SDHCI_CTRL_UHS_SDR12 ||
++	    uhs == SDHCI_CTRL_UHS_SDR25 ||
++	    uhs == SDHCI_CTRL_UHS_DDR50)
++		return false;
++
++	return true;
++}
++
++static void sdhci_sprd_write_phy_delay(struct sdhci_host *host)
++{
++	struct sdhci_sprd_host *sprd_host = TO_SPRD_HOST(host);
++	struct mmc_host *mmc = host->mmc;
++	u32 *p = sprd_host->phy_delay;
++	unsigned int idx = mmc->ios.timing;
++
++	if (mmc->ios.enhanced_strobe && idx == MMC_TIMING_MMC_HS400)
++		idx = MMC_TIMING_MMC_HS400 + 1;
++	if (idx < ARRAY_SIZE(sprd_host->phy_delay))
++		sdhci_writel(host, p[idx], SDHCI_SPRD_REG_32_DLL_DLY);
++}
++
+ static void sdhci_sprd_set_clock(struct sdhci_host *host, unsigned int clock)
+ {
+ 	bool en = false, clk_changed = false;
++	u32 dll_mask = SDHCI_SPRD_DLL_EN | SDHCI_SPRD_DLL_ALL_CPST_EN;
+ 
+ 	if (clock == 0) {
+ 		sdhci_writew(host, 0, SDHCI_CLOCK_CONTROL);
+-	} else if (clock != host->clock) {
++		sdhci_sprd_disable_phy_dll(host);
++		return;
++	}
++
++	if (clock != host->clock ||
++	    !(sdhci_readw(host, SDHCI_CLOCK_CONTROL) & SDHCI_CLOCK_INT_EN)) {
+ 		sdhci_sprd_sd_clk_off(host);
++		sdhci_sprd_disable_phy_dll(host);
+ 		_sdhci_sprd_set_clock(host, clock);
+ 
+ 		if (clock <= 400000)
+@@ -305,17 +366,27 @@ static void sdhci_sprd_set_clock(struct sdhci_host *host, unsigned int clock)
+ 					  SDHCI_SPRD_BIT_POSRD_DLY_INV, en);
+ 		clk_changed = true;
+ 	} else {
+-		_sdhci_sprd_set_clock(host, clock);
++		/*
++		 * Runtime resume calls set_clock(host, host->clock). Do not
++		 * zero SDHCI_CLOCK_CONTROL while PHY DLL is enabled, matching
++		 * stock sdhci-sprd.
++		 */
++		sdhci_sprd_sd_clk_on(host);
+ 	}
+ 
+-	/*
+-	 * According to the Spreadtrum SD host specification, when we changed
+-	 * the clock to be more than 52M, we should enable the PHY DLL which
+-	 * is used to track the clock frequency to make the clock work more
+-	 * stable. Otherwise deviation may occur of the higher clock.
+-	 */
+-	if (clk_changed && clock > SDHCI_SPRD_PHY_DLL_CLK)
+-		sdhci_sprd_enable_phy_dll(host);
++	if (sdhci_sprd_needs_phy_dll(host, clock)) {
++		u32 dll_cfg = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_CFG);
++		u32 dll_sts = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_STS0);
++
++		if (clk_changed ||
++		    (dll_cfg & dll_mask) != dll_mask ||
++		    !(dll_sts & SDHCI_SPRD_DLL_LOCKED))
++			sdhci_sprd_enable_phy_dll(host);
++	} else {
++		sdhci_sprd_disable_phy_dll(host);
++	}
++
++	sdhci_sprd_write_phy_delay(host);
+ }
+ 
+ static unsigned int sdhci_sprd_get_max_clock(struct sdhci_host *host)
+@@ -338,9 +409,6 @@ static void sdhci_sprd_set_uhs_signaling(struct sdhci_host *host,
+ 	u32 *p = sprd_host->phy_delay;
+ 	u16 ctrl_2;
+ 
+-	if (timing == host->timing)
+-		return;
+-
+ 	ctrl_2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+ 	/* Select Bus Speed Mode for host */
+ 	ctrl_2 &= ~SDHCI_CTRL_UHS_MASK;
+@@ -489,7 +557,9 @@ static void sdhci_sprd_check_auto_cmd23(struct mmc_host *mmc,
+ {
+ 	struct sdhci_host *host = mmc_priv(mmc);
+ 	struct sdhci_sprd_host *sprd_host = TO_SPRD_HOST(host);
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&host->lock, flags);
+ 	host->flags |= sprd_host->flags & SDHCI_AUTO_CMD23;
+ 
+ 	/*
+@@ -501,6 +571,7 @@ static void sdhci_sprd_check_auto_cmd23(struct mmc_host *mmc,
+ 	    mrq->sbc && (mrq->sbc->arg & SDHCI_SPRD_ARG2_STUFF) &&
+ 	    (host->flags & SDHCI_AUTO_CMD23))
+ 		host->flags &= ~SDHCI_AUTO_CMD23;
++	spin_unlock_irqrestore(&host->lock, flags);
+ }
+ 
+ static void sdhci_sprd_request(struct mmc_host *mmc, struct mmc_request *mrq)
+@@ -622,39 +693,48 @@ static int mmc_send_tuning_data(struct mmc_card *card)
+ 	return ret;
+ }
+ 
+-static int sdhci_sprd_get_best_clk_sample(struct mmc_host *mmc, u8 *value)
++static int sdhci_sprd_get_best_clk_sample(struct mmc_host *mmc, u8 *value,
++					  int period, int total)
+ {
+-	int range_end = SDHCI_SPRD_MAX_RANGE;
+-	int range_length = 0;
+-	int middle_range = 0;
+-	int count = 0;
++	int best_start = 0, best_len = 0;
++	int cur_start = 0, cur_len = 0;
+ 	int i;
+ 
+-	for (i = 0; i <= SDHCI_SPRD_MAX_RANGE; i++) {
+-		if (value[i]) {
+-			pr_debug("%s: tuning ok: %d\n", mmc_hostname(mmc), i);
+-			count++;
+-		} else {
+-			pr_debug("%s: tuning fail: %d\n", mmc_hostname(mmc), i);
+-			if (range_length < count) {
+-				range_length = count;
+-				range_end = i - 1;
++	/* Fold [period .. total-1] onto [0 .. total-period-1] like stock. */
++	for (i = 0; i < total - period; i++)
++		value[i] &= value[period + i];
++
++	/* Find longest circularly wrapping passing window in [0 .. period-1]. */
++	for (i = 0; i < period * 2; i++) {
++		if (value[i % period]) {
++			if (cur_len == 0)
++				cur_start = i;
++			cur_len++;
++			if (cur_len > period)
++				cur_len = period;
++			if (cur_len > best_len) {
++				best_len = cur_len;
++				best_start = cur_start;
+ 			}
+-			count = 0;
++		} else {
++			cur_len = 0;
+ 		}
+ 	}
+ 
+-	if (!count && !range_length)
++	if (!best_len)
+ 		return -EIO;
+ 
+-	if (count > range_length) {
+-		range_length = count;
+-		range_end = i - 1;
+-	}
++	return (best_start + best_len / 2) % period;
++}
+ 
+-	middle_range = range_end - (range_length - 1) / 2;
++static void sdhci_sprd_wait_dat_idle(struct sdhci_host *host)
++{
++	u32 state;
+ 
+-	return middle_range;
++	read_poll_timeout(sdhci_readl, state,
++			  (state & (SDHCI_DATA_LVL_MASK | SDHCI_DOING_READ)) ==
++			  SDHCI_DATA_LVL_MASK,
++			  250, 100000, false, host, SDHCI_PRESENT_STATE);
+ }
+ 
+ static int sdhci_sprd_tuning(struct mmc_host *mmc, struct mmc_card *card,
+@@ -663,27 +743,43 @@ static int sdhci_sprd_tuning(struct mmc_host *mmc, struct mmc_card *card,
+ 	struct sdhci_host *host = mmc_priv(mmc);
+ 	struct sdhci_sprd_host *sprd_host = TO_SPRD_HOST(host);
+ 	u32 *p = sprd_host->phy_delay;
+-	u32 dll_cfg, dll_dly;
+-	int best_clk_sample;
++	u32 dll_cfg, dll_cfg_orig, dll_dly;
++	int period, total, best_step, best_phase;
+ 	int err = 0;
++	bool use_dll_period = (type == SDHCI_SPRD_TUNING_SD_UHS);
+ 	u8 *value;
+ 	int i;
+ 
+-	value = kmalloc(SDHCI_SPRD_MAX_RANGE + 1, GFP_KERNEL);
+-	if (!value)
+-		return -ENOMEM;
+-
+ 	sdhci_reset(host, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
+ 
+-	if (type != SDHCI_SPRD_TUNING_SD_UHS) {
+-		dll_cfg = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_CFG);
+-		dll_cfg &= ~SDHCI_SPRD_CPST_EN;
+-		sdhci_writel(host, dll_cfg, SDHCI_SPRD_REG_32_DLL_CFG);
++	if (use_dll_period)
++		sdhci_sprd_clk_autogate(host, false);
++
++	dll_cfg_orig = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_CFG);
++	dll_cfg = dll_cfg_orig & ~SDHCI_SPRD_CPST_EN;
++	sdhci_writel(host, dll_cfg, SDHCI_SPRD_REG_32_DLL_CFG);
++
++	if (use_dll_period) {
++		u32 dll_cnt = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_STS0) & 0xff;
++
++		period = (sprd_host->version > 0xa) ? (dll_cnt << 1) : dll_cnt;
++		if (period <= 0 || period > SDHCI_SPRD_MAX_RANGE + 1)
++			period = SDHCI_SPRD_MAX_RANGE + 1;
++		total = min_t(int, (period * 150) / 100, SDHCI_SPRD_MAX_RANGE + 1);
++	} else {
++		period = SDHCI_SPRD_MAX_RANGE + 1;
++		total = period;
++	}
++
++	value = kmalloc(total, GFP_KERNEL);
++	if (!value) {
++		err = -ENOMEM;
++		goto out_restore_cfg;
+ 	}
+ 
+ 	dll_dly = p[mmc->ios.timing];
+ 
+-	for (i = 0; i <= SDHCI_SPRD_MAX_RANGE; i++) {
++	for (i = 0; i < total; i++) {
+ 		if (type == SDHCI_SPRD_TUNING_SD_HS_CMD ||
+ 		    type == SDHCI_SPRD_TUNING_SD_UHS) {
+ 			dll_dly &= ~SDHCI_SPRD_CMD_DLY_MASK;
+@@ -703,33 +799,57 @@ static int sdhci_sprd_tuning(struct mmc_host *mmc, struct mmc_card *card,
+ 			value[i] = !mmc_send_tuning_data(card);
+ 		else
+ 			value[i] = !mmc_send_tuning(mmc, opcode, NULL);
++
++		if (!value[i] && use_dll_period) {
++			sdhci_sprd_wait_dat_idle(host);
++			sdhci_reset(host, SDHCI_RESET_CMD | SDHCI_RESET_DATA);
++		}
+ 	}
+ 
+-	best_clk_sample = sdhci_sprd_get_best_clk_sample(mmc, value);
+-	if (best_clk_sample < 0) {
++	best_step = sdhci_sprd_get_best_clk_sample(mmc, value, period, total);
++	if (best_step < 0) {
+ 		dev_err(mmc_dev(host->mmc), "all tuning phase fail!\n");
+-		err = best_clk_sample;
++		err = best_step;
+ 		goto out;
+ 	}
+ 
++	if (use_dll_period) {
++		sdhci_writel(host, dll_cfg_orig | SDHCI_SPRD_CPST_EN,
++			     SDHCI_SPRD_REG_32_DLL_CFG);
++		best_phase = (best_step << 8) / period;
++		if (best_phase > SDHCI_SPRD_MAX_RANGE)
++			best_phase = SDHCI_SPRD_MAX_RANGE;
++	} else {
++		best_phase = best_step;
++	}
++
+ 	if (type == SDHCI_SPRD_TUNING_SD_HS_CMD ||
+ 	    type == SDHCI_SPRD_TUNING_SD_UHS) {
+ 		p[mmc->ios.timing] &= ~SDHCI_SPRD_CMD_DLY_MASK;
+-		p[mmc->ios.timing] |= ((best_clk_sample << 8) & SDHCI_SPRD_CMD_DLY_MASK);
++		p[mmc->ios.timing] |= ((best_phase << 8) & SDHCI_SPRD_CMD_DLY_MASK);
+ 	}
+ 	if (type == SDHCI_SPRD_TUNING_SD_HS_DATA ||
+ 	    type == SDHCI_SPRD_TUNING_SD_UHS) {
+ 		p[mmc->ios.timing] &= ~(SDHCI_SPRD_POSRD_DLY_MASK);
+-		p[mmc->ios.timing] |= ((best_clk_sample << 16) & SDHCI_SPRD_POSRD_DLY_MASK);
++		p[mmc->ios.timing] |= ((best_phase << 16) & SDHCI_SPRD_POSRD_DLY_MASK);
++	}
++	if (use_dll_period && (host->flags & SDHCI_HS400_TUNING)) {
++		p[MMC_TIMING_MMC_HS400] &= ~SDHCI_SPRD_CMD_DLY_MASK;
++		p[MMC_TIMING_MMC_HS400] |= ((best_phase << 8) & SDHCI_SPRD_CMD_DLY_MASK);
+ 	}
+ 
+-	pr_debug("%s: the best clk sample %d, delay value 0x%08x\n",
+-			mmc_hostname(host->mmc), best_clk_sample, p[mmc->ios.timing]);
++	dev_info(mmc_dev(host->mmc),
++		 "tuning done: period=%d total=%d step=%d phase=0x%02x dll_dly=0x%08x\n",
++		 period, total, best_step, best_phase, p[mmc->ios.timing]);
+ 
+ out:
+-	sdhci_writel(host, p[mmc->ios.timing], SDHCI_SPRD_REG_32_DLL_DLY);
+-
+ 	kfree(value);
++out_restore_cfg:
++	if (err && use_dll_period)
++		sdhci_writel(host, dll_cfg_orig, SDHCI_SPRD_REG_32_DLL_CFG);
++	sdhci_writel(host, p[mmc->ios.timing], SDHCI_SPRD_REG_32_DLL_DLY);
++	if (use_dll_period)
++		sdhci_sprd_clk_autogate(host, true);
+ 
+ 	return err;
+ }
+-- 
+2.56.0
+

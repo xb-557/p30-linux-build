@@ -1,0 +1,38 @@
+From 2c822e0292d18dddda9c30a7e8e9b80981f34c8f Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 19:11:55 +0800
+Subject: [PATCH 58/61] arm64: dts: sprd: p30: fix rear (270) and front (90)
+ camera rotations
+
+On Teclast P30 (800x1280 portrait panel, landscape tablet with hwrotation=90),
+the rear OV5675 is mounted at 270 deg relative to the portrait panel (90 deg
+flipped portrait preview by 180 deg) and the front OV02A10 at 90 deg.
+---
+ arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+index b0077512c..1450a92e8 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+@@ -390,7 +390,7 @@ camera@36 {
+ 		avdd-supply = <&vddcama0>;
+ 		dovdd-supply = <&vddcamio>;
+ 		dvdd-supply = <&vddcamd0>;
+-		rotation = <90>;
++		rotation = <270>;
+ 		orientation = <1>;
+ 
+ 		port {
+@@ -422,7 +422,7 @@ camera@3d {
+ 		avdd-supply = <&vddcama0>;
+ 		dovdd-supply = <&vddcamio>;
+ 		dvdd-supply = <&vddcamd0>;
+-		rotation = <270>;
++		rotation = <90>;
+ 		orientation = <0>;
+ 
+ 		port {
+-- 
+2.56.0
+

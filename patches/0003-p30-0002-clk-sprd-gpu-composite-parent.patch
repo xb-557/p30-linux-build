@@ -1,0 +1,117 @@
+From 26a9a2d2c2c4ad668e33856590f44871acae123f Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:09:58 +0800
+Subject: [PATCH 03/61] p30: 0002-clk-sprd-gpu-composite-parent
+
+---
+ drivers/clk/sprd/composite.c   | 45 ++++++++++++++++++++++++++++++++++
+ drivers/clk/sprd/composite.h   | 20 +++++++++++++++
+ drivers/clk/sprd/ums9230-clk.c |  4 +--
+ 3 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/sprd/composite.c b/drivers/clk/sprd/composite.c
+index ad6b6383e..9edeef76e 100644
+--- a/drivers/clk/sprd/composite.c
++++ b/drivers/clk/sprd/composite.c
+@@ -57,3 +57,48 @@ const struct clk_ops sprd_comp_ops = {
+ 	.set_rate	= sprd_comp_set_rate,
+ };
+ EXPORT_SYMBOL_GPL(sprd_comp_ops);
++
++static int sprd_comp_parent_determine_rate(struct clk_hw *hw,
++					   struct clk_rate_request *req)
++{
++	struct sprd_comp *cc = hw_to_sprd_comp(hw);
++	struct clk_hw *parent;
++	unsigned long rate_diff, best_rate_diff = ~0UL, best_rate = 0;
++	int i, ret;
++
++	req->best_parent_hw = NULL;
++	for (i = 0; i < clk_hw_get_num_parents(hw); i++) {
++		struct clk_rate_request tmp_req;
++
++		parent = clk_hw_get_parent_by_index(hw, i);
++		if (!parent)
++			continue;
++		clk_hw_forward_rate_request(hw, req, parent, &tmp_req, req->rate);
++		tmp_req.best_parent_hw = parent;
++		tmp_req.best_parent_rate = clk_hw_get_rate(parent);
++		ret = divider_determine_rate(hw, &tmp_req, NULL, cc->div.width, 0);
++		if (ret)
++			continue;
++		rate_diff = req->rate >= tmp_req.rate ? req->rate - tmp_req.rate :
++						       tmp_req.rate - req->rate;
++		if (!rate_diff || !req->best_parent_hw || best_rate_diff > rate_diff) {
++			req->best_parent_hw = parent;
++			req->best_parent_rate = tmp_req.best_parent_rate;
++			best_rate_diff = rate_diff;
++			best_rate = tmp_req.rate;
++		}
++		if (!rate_diff)
++			return 0;
++	}
++	req->rate = best_rate;
++	return 0;
++}
++
++const struct clk_ops sprd_comp_parent_ops = {
++	.get_parent = sprd_comp_get_parent,
++	.set_parent = sprd_comp_set_parent,
++	.determine_rate = sprd_comp_parent_determine_rate,
++	.recalc_rate = sprd_comp_recalc_rate,
++	.set_rate = sprd_comp_set_rate,
++};
++EXPORT_SYMBOL_GPL(sprd_comp_parent_ops);
+diff --git a/drivers/clk/sprd/composite.h b/drivers/clk/sprd/composite.h
+index 15cec97d2..1360e674c 100644
+--- a/drivers/clk/sprd/composite.h
++++ b/drivers/clk/sprd/composite.h
+@@ -82,5 +82,25 @@ static inline struct sprd_comp *hw_to_sprd_comp(const struct clk_hw *hw)
+ }
+ 
+ extern const struct clk_ops sprd_comp_ops;
++extern const struct clk_ops sprd_comp_parent_ops;
++
++#define SPRD_COMP_CLK_HW_INIT_FN_OPS(_struct, _name, _parent, _reg, _table, \
++				 _mshift, _mwidth, _doffset, _dshift, \
++				 _dwidth, _flags, _fn, _ops) \
++	struct sprd_comp _struct = { \
++		.mux = _SPRD_MUX_CLK(_mshift, _mwidth, _table), \
++		.div = _SPRD_DIV_CLK(_doffset, _dshift, _dwidth), \
++		.common = { \
++			.regmap = NULL, .reg = _reg, \
++			.hw.init = _fn(_name, _parent, _ops, _flags), \
++		} \
++	}
++
++#define SPRD_COMP_CLK_DATA_PARENT(_struct, _name, _parent, _reg, _mshift, \
++				  _mwidth, _dshift, _dwidth, _flags) \
++	SPRD_COMP_CLK_HW_INIT_FN_OPS(_struct, _name, _parent, _reg, NULL, \
++				     _mshift, _mwidth, 0x0, _dshift, _dwidth, \
++				     _flags, CLK_HW_INIT_PARENTS_DATA, \
++				     &sprd_comp_parent_ops)
+ 
+ #endif /* _SPRD_COMPOSITE_H_ */
+diff --git a/drivers/clk/sprd/ums9230-clk.c b/drivers/clk/sprd/ums9230-clk.c
+index 88fd9b521..e9a820fc2 100644
+--- a/drivers/clk/sprd/ums9230-clk.c
++++ b/drivers/clk/sprd/ums9230-clk.c
+@@ -1829,13 +1829,13 @@ static const struct clk_parent_data gpu_parents[] = {
+ 	{ .hw = &gpll.common.hw  },
+ };
+ 
+-static SPRD_COMP_CLK_DATA(gpu_core_clk, "gpu-core-clk", gpu_parents,
++static SPRD_COMP_CLK_DATA_PARENT(gpu_core_clk, "gpu-core-clk", gpu_parents,
+ 			  0x4, 4, 3, 8, 3, 0);
+ 
+ static SPRD_GATE_CLK_HW(gpu_core_gate, "gpu-core-gate", &gpu_core_clk.common.hw,
+ 			0x4, BIT(0), CLK_SET_RATE_PARENT, 0);
+ 
+-static SPRD_COMP_CLK_DATA(gpu_mem_clk, "gpu-mem-clk", gpu_parents,
++static SPRD_COMP_CLK_DATA_PARENT(gpu_mem_clk, "gpu-mem-clk", gpu_parents,
+ 			  0x8, 4, 3, 8, 3, 0);
+ 
+ static SPRD_GATE_CLK_HW(gpu_mem_gate, "gpu-mem-gate", &gpu_mem_clk.common.hw,
+-- 
+2.56.0
+

@@ -1,0 +1,342 @@
+From 9ff7c630384b7bcce419c55bc542cb0738c41350 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:09:59 +0800
+Subject: [PATCH 04/61] p30: 0003-gpu-panfrost-and-cpufreq-shared-rail
+
+---
+ drivers/cpufreq/sprd-cpufreq-v2.c           | 91 +++++++++++++++++++--
+ drivers/cpuidle/cpuidle-psci.c              |  6 ++
+ drivers/gpu/drm/panfrost/panfrost_devfreq.c | 69 +++++++++++++++-
+ drivers/gpu/drm/panfrost/panfrost_devfreq.h |  1 +
+ drivers/gpu/drm/panfrost/panfrost_job.c     |  6 +-
+ 5 files changed, 162 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/cpufreq/sprd-cpufreq-v2.c b/drivers/cpufreq/sprd-cpufreq-v2.c
+index 38c6a2ef9..519bdfe0a 100644
+--- a/drivers/cpufreq/sprd-cpufreq-v2.c
++++ b/drivers/cpufreq/sprd-cpufreq-v2.c
+@@ -7,6 +7,7 @@
+ #include <linux/cpufreq.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
++#include <linux/mutex.h>
+ #include <linux/platform_device.h>
+ 
+ #define SPRD_CPUFREQ_MIN_TEMPERATURE	(-274)
+@@ -89,6 +90,47 @@
+ 			    ARM_SMCCC_OWNER_SIP,			\
+ 			    0x060c))
+ 
++static bool p30_enable = true;
++module_param(p30_enable, bool, 0600);
++
++/* P5Y6 shares SC2730 DCDC_GPU between cluster1 (CPU6/7) and the Mali GPU.
++ * Serialize cluster1 ATF DVFS calls with panfrost so GPU >= 768 MHz keeps the
++ * rail >= 821.875 mV (index 4) without Linux SPI overwriting ATF voltage state.
++ */
++static DEFINE_MUTEX(p30_cpu1_lock);
++static unsigned int p30_cpu1_req_idx;
++static unsigned int p30_gpu_min_cpu1_idx;
++static unsigned int p30_cpu1_max_idx;
++static bool p30_cpu1_ready;
++
++int p30_cpu1_set_gpu_min_index(unsigned int min_idx)
++{
++	struct arm_smccc_res res;
++	unsigned int hw_idx;
++
++	mutex_lock(&p30_cpu1_lock);
++	if (!p30_cpu1_ready) {
++		mutex_unlock(&p30_cpu1_lock);
++		return -EAGAIN;
++	}
++	if (min_idx > p30_cpu1_max_idx) {
++		mutex_unlock(&p30_cpu1_lock);
++		return -ERANGE;
++	}
++	if (!min_idx && !p30_gpu_min_cpu1_idx) {
++		mutex_unlock(&p30_cpu1_lock);
++		return 0;
++	}
++	hw_idx = max(p30_cpu1_req_idx, min_idx);
++	arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_SET, 1,
++		      hw_idx, 0, 0, 0, 0, 0, &res);
++	if (!res.a0)
++		p30_gpu_min_cpu1_idx = min_idx;
++	mutex_unlock(&p30_cpu1_lock);
++	return res.a0 ? -EINVAL : 0;
++}
++EXPORT_SYMBOL_GPL(p30_cpu1_set_gpu_min_index);
++
+ struct sprd_cpufreq_data {
+ 	struct device *cpu_dev;
+ 	u32 cluster;
+@@ -100,11 +142,29 @@ static int sprd_cpufreq_set_target(struct cpufreq_policy *policy,
+ 	struct sprd_cpufreq_data *data = policy->driver_data;
+ 	struct arm_smccc_res res;
+ 
+-	arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_SET, data->cluster,
+-		      index, 0, 0, 0, 0, 0, &res);
++	if (data->cluster == 1) {
++		unsigned int hw_idx;
+ 
+-	if (res.a0)
++		mutex_lock(&p30_cpu1_lock);
++		hw_idx = max(index, p30_gpu_min_cpu1_idx);
++		if (hw_idx > p30_cpu1_max_idx) {
++			mutex_unlock(&p30_cpu1_lock);
++			return -ERANGE;
++		}
++		arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_SET, data->cluster,
++			      hw_idx, 0, 0, 0, 0, 0, &res);
++		if (!res.a0)
++			p30_cpu1_req_idx = index;
++		mutex_unlock(&p30_cpu1_lock);
++	} else {
++		arm_smccc_smc(SPRD_SIP_SVC_DVFS_FREQ_SET, data->cluster,
++			      index, 0, 0, 0, 0, 0, &res);
++	}
++
++	if (res.a0) {
++		dev_warn_ratelimited(data->cpu_dev, "DVFS FREQ_SET(%u,%u) -> %lx\n", data->cluster, index, res.a0);
+ 		return -EINVAL;
++	}
+ 
+ 	return 0;
+ }
+@@ -135,7 +195,7 @@ static int sprd_cpufreq_table_init(struct cpufreq_policy *policy,
+ {
+ 	struct sprd_cpufreq_data *data = policy->driver_data;
+ 	struct arm_smccc_res res;
+-	unsigned int i, length;
++	unsigned int i, length, prev_khz = 0;
+ 	int ret;
+ 
+ 	arm_smccc_smc(SPRD_SIP_SVC_DVFS_TABLE_UPDATE, data->cluster,
+@@ -148,6 +208,8 @@ static int sprd_cpufreq_table_init(struct cpufreq_policy *policy,
+ 	}
+ 
+ 	length = res.a1;
++	if (!length)
++		return -EINVAL;
+ 
+ 	for (i = 0; i < length; i++) {
+ 		arm_smccc_smc(SPRD_SIP_SVC_DVFS_PAIR_GET, data->cluster,
+@@ -160,10 +222,16 @@ static int sprd_cpufreq_table_init(struct cpufreq_policy *policy,
+ 		dev_dbg(data->cpu_dev, "[%d] freq: %lu voltage: %lu\n",
+ 			i, res.a1, res.a2);
+ 
++		if (res.a1 / 1000 <= prev_khz) {
++			dev_err(data->cpu_dev, "invalid DVFS pair order at %u\n", i);
++			return -EINVAL;
++		}
++		prev_khz = res.a1 / 1000;
+ 		ret = dev_pm_opp_add(data->cpu_dev, res.a1, res.a2);
+ 		if (ret) {
+ 			dev_warn(data->cpu_dev, "failed to add freq %lu: %d\n",
+ 				 res.a1, ret);
++			return ret;
+ 		}
+ 	}
+ 
+@@ -184,6 +252,12 @@ static int sprd_cpufreq_table_init(struct cpufreq_policy *policy,
+ 	}
+ 
+ 	ret = dev_pm_opp_init_cpufreq_table(data->cpu_dev, &policy->freq_table);
++	if (!ret && data->cluster == 1 && length) {
++		mutex_lock(&p30_cpu1_lock);
++		p30_cpu1_max_idx = length - 1;
++		p30_cpu1_ready = true;
++		mutex_unlock(&p30_cpu1_lock);
++	}
+ 	if (ret) {
+ 		dev_err(data->cpu_dev, "failed to init cpufreq table\n");
+ 		return ret;
+@@ -210,9 +284,9 @@ static int sprd_cpufreq_init(struct cpufreq_policy *policy)
+ 						 "performance-domains",
+ 						 "#performance-domain-cells",
+ 						 policy->cpus, &args);
+-	of_node_put(args.np);
+ 	if (ret)
+ 		return ret;
++	of_node_put(args.np);
+ 
+ 	data = kzalloc(sizeof(*data), GFP_KERNEL);
+ 	if (!data)
+@@ -246,6 +320,7 @@ static int sprd_cpufreq_init(struct cpufreq_policy *policy)
+ 	else
+ 		temperature = SPRD_CPUFREQ_MIN_TEMPERATURE;
+ 
++	of_node_put(np);
+ 	ret = sprd_cpufreq_table_init(policy, temperature);
+ 	if (ret) {
+ 		dev_pm_opp_remove_all_dynamic(cpu_dev);
+@@ -359,8 +434,7 @@ static int sprd_cpufreq_cluster_init(struct device *dev,
+ 	kfree(buf);
+ 	nvmem_cell_put(cell);
+ 	if (res.a0) {
+-		dev_err(dev, "%pOF: failed to set DVFS bin\n", np);
+-		return -EINVAL;
++		dev_warn(dev, "%pOF: DVFS bin set returned %lx\n", np, res.a0);
+ 	}
+ 
+ 	ret = of_property_read_u64(dev->of_node, "sprd,soc-version", &version);
+@@ -383,6 +457,9 @@ static int sprd_cpufreq_probe(struct platform_device *pdev)
+ 	bool first_cluster = true;
+ 	int ret;
+ 
++	if (!p30_enable)
++		return -ENODEV;
++
+ 	for_each_available_child_of_node(pdev->dev.of_node, np) {
+ 		ret = sprd_cpufreq_cluster_init(&pdev->dev, np, first_cluster);
+ 		if (ret)
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index dcf20ea5e..0d6ab54ec 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -409,6 +409,12 @@ static int psci_idle_init_cpu(struct device *dev, int cpu)
+ 		return ret;
+ 	}
+ 
++	if (cpu == 7 && of_machine_is_compatible("teclast,p30") &&
++	    drv->state_count == 2 && !strcmp(drv->states[1].name, "cpu-pd-big")) {
++		drv->states[1].flags |= CPUIDLE_FLAG_OFF;
++		pr_info("P30 CPU7 cpu-pd-big disabled by default\n");
++	}
++
+ 	ret = cpuidle_register(drv, NULL);
+ 	if (ret)
+ 		goto deinit;
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index b51c30778..77a1a2422 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -2,12 +2,16 @@
+ /* Copyright 2019 Collabora ltd. */
+ 
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/devfreq.h>
+ #include <linux/devfreq_cooling.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/of.h>
+ #include <linux/pm_opp.h>
+ 
++extern int p30_cpu1_set_gpu_min_index(unsigned int min_idx);
++
+ #include <drm/drm_print.h>
+ 
+ #include "panfrost_device.h"
+@@ -40,9 +44,67 @@ static int panfrost_devfreq_target(struct device *dev, unsigned long *freq,
+ 		return PTR_ERR(opp);
+ 	dev_pm_opp_put(opp);
+ 
+-	err = dev_pm_opp_set_rate(dev, *freq);
+-	if (!err)
+-		pfdev->pfdevfreq.current_frequency = *freq;
++	{
++		struct panfrost_devfreq *df = &pfdev->pfdevfreq;
++		unsigned long core, mem, irqflags;
++		bool busy, high;
++		int n;
++
++		if (!of_machine_is_compatible("teclast,p30") || !pfdev->mem_clock) {
++			err = dev_pm_opp_set_rate(dev, *freq);
++			if (!err)
++				df->current_frequency = *freq;
++			return err;
++		}
++
++		/* Block new submissions while IRQ completion drains the slots.
++		 * Never sleep holding the utilization spinlock. */
++		mutex_lock(&df->rate_lock);
++		core = clk_get_rate(pfdev->clock);
++		mem = clk_get_rate(pfdev->mem_clock);
++		err = 0;
++		if (core == *freq && mem == *freq)
++			goto out_rate;
++		for (n = 0; n < 40; n++) {
++			spin_lock_irqsave(&df->lock, irqflags);
++			busy = df->busy_count != 0;
++			spin_unlock_irqrestore(&df->lock, irqflags);
++			if (!busy)
++				break;
++			usleep_range(200, 300);
++		}
++		if (busy)
++			goto out_rate;
++
++		high = *freq > 614400000UL;
++		if (high && p30_cpu1_set_gpu_min_index(4)) {
++			err = -EAGAIN;
++			goto out_rate;
++		}
++		/* Keep memory at least as fast as the core throughout. */
++		if (mem < *freq) {
++			err = clk_set_rate(pfdev->mem_clock, *freq);
++			if (err || clk_get_rate(pfdev->mem_clock) != *freq) {
++				err = err ?: -EIO;
++				goto out_rate;
++			}
++		}
++		err = dev_pm_opp_set_rate(dev, *freq);
++		if (err || clk_get_rate(pfdev->clock) != *freq) {
++			err = err ?: -EIO;
++			goto out_rate;
++		}
++		if (mem > *freq)
++			err = clk_set_rate(pfdev->mem_clock, *freq);
++		if (!err && clk_get_rate(pfdev->mem_clock) != *freq)
++			err = -EIO;
++		if (!err && !high)
++			err = p30_cpu1_set_gpu_min_index(0);
++out_rate:
++		*freq = clk_get_rate(pfdev->clock);
++		df->current_frequency = *freq;
++		mutex_unlock(&df->rate_lock);
++	}
+ 
+ 	return err;
+ }
+@@ -159,6 +221,7 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 	}
+ 	pfdevfreq->opp_of_table_added = true;
+ 
++	mutex_init(&pfdevfreq->rate_lock);
+ 	spin_lock_init(&pfdevfreq->lock);
+ 
+ 	panfrost_devfreq_reset(pfdevfreq);
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.h b/drivers/gpu/drm/panfrost/panfrost_devfreq.h
+index 48dbe185f..085655e7c 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.h
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.h
+@@ -26,6 +26,7 @@ struct panfrost_devfreq {
+ 	ktime_t idle_time;
+ 	ktime_t time_last_update;
+ 	int busy_count;
++	struct mutex rate_lock;
+ 	/*
+ 	 * Protect busy_time, idle_time, time_last_update and busy_count
+ 	 * because these can be updated concurrently between multiple jobs.
+diff --git a/drivers/gpu/drm/panfrost/panfrost_job.c b/drivers/gpu/drm/panfrost/panfrost_job.c
+index d59b4863b..e2b6b7680 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -223,7 +223,11 @@ static int panfrost_job_hw_submit(struct panfrost_job *job, int js)
+ 
+ 	cfg = ret;
+ 
+-	panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
++	if (pfdev->pfdevfreq.devfreq) {
++		mutex_lock(&pfdev->pfdevfreq.rate_lock);
++		panfrost_devfreq_record_busy(&pfdev->pfdevfreq);
++		mutex_unlock(&pfdev->pfdevfreq.rate_lock);
++	}
+ 
+ 	job_write(pfdev, JS_HEAD_NEXT_LO(js), lower_32_bits(jc_head));
+ 	job_write(pfdev, JS_HEAD_NEXT_HI(js), upper_32_bits(jc_head));
+-- 
+2.56.0
+

@@ -1,0 +1,26 @@
+From fbdd21365de92a1ee6dd392a820623c42ee29810 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 21:13:02 +0800
+Subject: [PATCH 52/61] arm64: configs: p30: enable CONFIG_SECURITY_LANDLOCK
+ and CONFIG_PSI for Arch/systemd
+
+---
+ arch/arm64/configs/p30.config | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/configs/p30.config b/arch/arm64/configs/p30.config
+index 825809976..461d140ed 100644
+--- a/arch/arm64/configs/p30.config
++++ b/arch/arm64/configs/p30.config
+@@ -124,6 +124,8 @@ CONFIG_ZRAM=y
+ CONFIG_ZRAM_BACKEND_ZSTD=y
+ CONFIG_TMPFS_POSIX_ACL=y
+ CONFIG_TMPFS_XATTR=y
++CONFIG_SECURITY_LANDLOCK=y
++CONFIG_PSI=y
+ CONFIG_UHID=y
+ CONFIG_INPUT_UINPUT=y
+ CONFIG_NFTABLES=y
+-- 
+2.56.0
+

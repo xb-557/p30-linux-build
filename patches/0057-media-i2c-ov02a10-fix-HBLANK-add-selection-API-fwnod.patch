@@ -1,0 +1,220 @@
+From a06ac32f79c8ed1bd049193bb19bb9ffd75dfee5 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 19:11:54 +0800
+Subject: [PATCH 57/61] media: i2c: ov02a10: fix HBLANK, add selection API,
+ fwnode properties and flips
+
+Fix negative HBLANK (-666 -> 268, since hts_def=0x3a6 is in 2-pixel units
+yielding 1868 pixels/line at 30.04 fps), implement get_selection for
+libcamera active/native/crop rectangles, register V4L2 fwnode orientation
+and rotation controls, and expose V4L2_CID_HFLIP/VFLIP backed by register
+0x3f with Bayer layout updates.
+---
+ drivers/media/i2c/ov02a10.c | 100 ++++++++++++++++++++++++++----------
+ 1 file changed, 74 insertions(+), 26 deletions(-)
+
+diff --git a/drivers/media/i2c/ov02a10.c b/drivers/media/i2c/ov02a10.c
+index d019b554e..49944ca76 100644
+--- a/drivers/media/i2c/ov02a10.c
++++ b/drivers/media/i2c/ov02a10.c
+@@ -123,6 +123,8 @@ struct ov02a10 {
+ 	struct v4l2_mbus_framefmt fmt;
+ 	struct v4l2_ctrl_handler ctrl_handler;
+ 	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *vflip;
+ 
+ 	const struct ov02a10_mode *cur_mode;
+ };
+@@ -287,6 +289,37 @@ static int ov02a10_write_array(struct ov02a10 *ov02a10,
+ 	return 0;
+ }
+ 
++static u32 ov02a10_get_format_code(struct ov02a10 *ov02a10)
++{
++	static const u32 codes[2][2] = {
++		{ MEDIA_BUS_FMT_SBGGR10_1X10, MEDIA_BUS_FMT_SGBRG10_1X10 },
++		{ MEDIA_BUS_FMT_SGRBG10_1X10, MEDIA_BUS_FMT_SRGGB10_1X10 },
++	};
++	u32 hflip = ov02a10->hflip ? ov02a10->hflip->val : 0;
++	u32 vflip = ov02a10->vflip ? ov02a10->vflip->val : 0;
++
++	return codes[vflip & 1][hflip & 1];
++}
++
++static int ov02a10_get_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = 1600;
++		sel->r.height = 1200;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static void ov02a10_fill_fmt(const struct ov02a10_mode *mode,
+ 			     struct v4l2_mbus_framefmt *fmt)
+ {
+@@ -312,7 +345,7 @@ static int ov02a10_set_fmt(struct v4l2_subdev *sd,
+ 	}
+ 
+ 	/* Only one sensor mode supported */
+-	mbus_fmt->code = ov02a10->fmt.code;
++	mbus_fmt->code = ov02a10_get_format_code(ov02a10);
+ 	ov02a10_fill_fmt(ov02a10->cur_mode, mbus_fmt);
+ 
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+@@ -341,7 +374,7 @@ static int ov02a10_get_fmt(struct v4l2_subdev *sd,
+ 							    fmt->pad);
+ 	} else {
+ 		fmt->format = ov02a10->fmt;
+-		mbus_fmt->code = ov02a10->fmt.code;
++		mbus_fmt->code = ov02a10_get_format_code(ov02a10);
+ 		ov02a10_fill_fmt(ov02a10->cur_mode, mbus_fmt);
+ 	}
+ 
+@@ -359,7 +392,7 @@ static int ov02a10_enum_mbus_code(struct v4l2_subdev *sd,
+ 	if (code->index != 0)
+ 		return -EINVAL;
+ 
+-	code->code = ov02a10->fmt.code;
++	code->code = ov02a10_get_format_code(ov02a10);
+ 
+ 	return 0;
+ }
+@@ -477,19 +510,7 @@ static int __ov02a10_start_stream(struct ov02a10 *ov02a10)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Set orientation to 180 degree */
+-	if (ov02a10->upside_down) {
+-		ret = i2c_smbus_write_byte_data(client, REG_MIRROR_FLIP_CONTROL,
+-						REG_MIRROR_FLIP_ENABLE);
+-		if (ret < 0) {
+-			dev_err(ov02a10->dev, "failed to set orientation\n");
+-			return ret;
+-		}
+-		ret = i2c_smbus_write_byte_data(client, REG_GLOBAL_EFFECTIVE,
+-						REG_ENABLE);
+-		if (ret < 0)
+-			return ret;
+-	}
++
+ 
+ 	/* Set MIPI TX speed according to DT property */
+ 	if (ov02a10->mipi_clock_voltage != OV02A10_MIPI_TX_SPEED_DEFAULT) {
+@@ -556,6 +577,8 @@ static int ov02a10_s_stream(struct v4l2_subdev *sd, int on)
+ 		pm_runtime_put(ov02a10->dev);
+ 	}
+ 
++	__v4l2_ctrl_grab(ov02a10->hflip, on);
++	__v4l2_ctrl_grab(ov02a10->vflip, on);
+ 	ov02a10->streaming = on;
+ 	mutex_unlock(&ov02a10->mutex);
+ 
+@@ -690,6 +713,18 @@ static int ov02a10_set_ctrl(struct v4l2_ctrl *ctrl)
+ 	case V4L2_CID_VBLANK:
+ 		ret = ov02a10_set_vblank(ov02a10, ctrl->val);
+ 		break;
++	case V4L2_CID_HFLIP:
++	case V4L2_CID_VFLIP: {
++		struct i2c_client *client = v4l2_get_subdevdata(&ov02a10->subdev);
++		u8 val = ((ov02a10->vflip->val & 1) << 1) | (ov02a10->hflip->val & 1);
++
++		ret = i2c_smbus_write_byte_data(client, REG_PAGE_SWITCH, REG_ENABLE);
++		if (!ret)
++			ret = i2c_smbus_write_byte_data(client, REG_MIRROR_FLIP_CONTROL, val);
++		if (!ret)
++			ret = i2c_smbus_write_byte_data(client, REG_GLOBAL_EFFECTIVE, REG_ENABLE);
++		break;
++	}
+ 	case V4L2_CID_TEST_PATTERN:
+ 		ret = ov02a10_set_test_pattern(ov02a10, ctrl->val);
+ 		break;
+@@ -712,6 +747,7 @@ static const struct v4l2_subdev_pad_ops ov02a10_pad_ops = {
+ 	.enum_frame_size = ov02a10_enum_frame_sizes,
+ 	.get_fmt = ov02a10_get_fmt,
+ 	.set_fmt = ov02a10_set_fmt,
++	.get_selection = ov02a10_get_selection,
+ };
+ 
+ static const struct v4l2_subdev_ops ov02a10_subdev_ops = {
+@@ -744,7 +780,9 @@ static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
+ 
+ 	handler = &ov02a10->ctrl_handler;
+ 	mode = ov02a10->cur_mode;
+-	ret = v4l2_ctrl_handler_init(handler, 7);
++	struct v4l2_fwnode_device_properties props;
++
++	ret = v4l2_ctrl_handler_init(handler, 11);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -759,7 +797,8 @@ static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
+ 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_PIXEL_RATE, 0, pixel_rate, 1,
+ 			  pixel_rate);
+ 
+-	h_blank = mode->hts_def - mode->width;
++	/* hts_def is expressed in 2-pixel units (0x3a6 * 2 = 1868 -> ~30.04 fps). */
++	h_blank = mode->hts_def * 2 - mode->width;
+ 	v4l2_ctrl_new_std(handler, NULL, V4L2_CID_HBLANK, h_blank, h_blank, 1,
+ 			  h_blank);
+ 
+@@ -786,6 +825,22 @@ static int ov02a10_initialize_controls(struct ov02a10 *ov02a10)
+ 				     ARRAY_SIZE(ov02a10_test_pattern_menu) - 1,
+ 				     0, 0, ov02a10_test_pattern_menu);
+ 
++	ov02a10->hflip = v4l2_ctrl_new_std(handler, &ov02a10_ctrl_ops,
++					   V4L2_CID_HFLIP, 0, 1, 1, 0);
++	if (ov02a10->hflip)
++		ov02a10->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	ov02a10->vflip = v4l2_ctrl_new_std(handler, &ov02a10_ctrl_ops,
++					   V4L2_CID_VFLIP, 0, 1, 1, 0);
++	if (ov02a10->vflip)
++		ov02a10->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
++
++	ret = v4l2_fwnode_device_parse(ov02a10->dev, &props);
++	if (ret)
++		goto err_free_handler;
++
++	v4l2_ctrl_new_fwnode_properties(handler, &ov02a10_ctrl_ops, &props);
++
+ 	if (handler->error) {
+ 		ret = handler->error;
+ 		dev_err(ov02a10->dev, "failed to init controls(%d)\n", ret);
+@@ -859,7 +914,6 @@ static int ov02a10_probe(struct i2c_client *client)
+ 	struct device *dev = &client->dev;
+ 	struct ov02a10 *ov02a10;
+ 	unsigned int i;
+-	unsigned int rotation;
+ 	int ret;
+ 
+ 	ov02a10 = devm_kzalloc(dev, sizeof(*ov02a10), GFP_KERNEL);
+@@ -878,13 +932,7 @@ static int ov02a10_probe(struct i2c_client *client)
+ 
+ 	ov02a10->fmt.code = MEDIA_BUS_FMT_SBGGR10_1X10;
+ 
+-	/* Optional indication of physical rotation of sensor */
+-	rotation = 0;
+-	device_property_read_u32(dev, "rotation", &rotation);
+-	if (rotation == 180) {
+-		ov02a10->upside_down = true;
+-		ov02a10->fmt.code = MEDIA_BUS_FMT_SRGGB10_1X10;
+-	}
++
+ 
+ 	ov02a10->eclk = devm_v4l2_sensor_clk_get_legacy(dev, "eclk", false, 0);
+ 	if (IS_ERR(ov02a10->eclk))
+-- 
+2.56.0
+

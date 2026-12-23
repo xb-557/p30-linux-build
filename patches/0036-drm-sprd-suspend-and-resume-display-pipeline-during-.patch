@@ -1,0 +1,57 @@
+From 6755d110e76531ee65546ff62314aa4357cf9d42 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 14:28:16 +0800
+Subject: [PATCH 36/61] drm/sprd: suspend and resume display pipeline during
+ system sleep
+
+---
+ drivers/gpu/drm/sprd/sprd_drm.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/drivers/gpu/drm/sprd/sprd_drm.c b/drivers/gpu/drm/sprd/sprd_drm.c
+index 02a164740..e15ee6a31 100644
+--- a/drivers/gpu/drm/sprd/sprd_drm.c
++++ b/drivers/gpu/drm/sprd/sprd_drm.c
+@@ -18,6 +18,7 @@
+ #include <drm/drm_fbdev_dma.h>
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_gem_framebuffer_helper.h>
++#include <drm/drm_modeset_helper.h>
+ #include <drm/drm_of.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_vblank.h>
+@@ -224,6 +225,23 @@ static const struct of_device_id drm_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, drm_match_table);
+ 
++static int sprd_drm_suspend(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++
++	return drm ? drm_mode_config_helper_suspend(drm) : 0;
++}
++
++static int sprd_drm_resume(struct device *dev)
++{
++	struct drm_device *drm = dev_get_drvdata(dev);
++
++	return drm ? drm_mode_config_helper_resume(drm) : 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sprd_drm_pm_ops,
++				sprd_drm_suspend, sprd_drm_resume);
++
+ static struct platform_driver sprd_drm_driver = {
+ 	.probe = sprd_drm_probe,
+ 	.remove = sprd_drm_remove,
+@@ -231,6 +249,7 @@ static struct platform_driver sprd_drm_driver = {
+ 	.driver = {
+ 		.name = "sprd-drm-drv",
+ 		.of_match_table = drm_match_table,
++		.pm = pm_sleep_ptr(&sprd_drm_pm_ops),
+ 	},
+ };
+ 
+-- 
+2.56.0
+

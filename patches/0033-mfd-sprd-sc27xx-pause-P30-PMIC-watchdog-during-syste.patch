@@ -1,0 +1,149 @@
+From 6b80199ba6037fa5299006b0584a89ca3996a366 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 14:28:16 +0800
+Subject: [PATCH 33/61] mfd: sprd-sc27xx: pause P30 PMIC watchdog during system
+ suspend
+
+---
+ drivers/mfd/sprd-sc27xx-spi.c | 68 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 63 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mfd/sprd-sc27xx-spi.c b/drivers/mfd/sprd-sc27xx-spi.c
+index a21967f1c..0a8816bc5 100644
+--- a/drivers/mfd/sprd-sc27xx-spi.c
++++ b/drivers/mfd/sprd-sc27xx-spi.c
+@@ -47,6 +47,10 @@ struct sprd_pmic {
+ 	struct regmap_irq_chip_data *irq_data;
+ 	const struct sprd_pmic_data *pdata;
+ 	int irq;
++	struct watchdog_device *p30_wdt;
++	unsigned int p30_wdt_ctrl;
++	unsigned int p30_wdt_suspend_left;
++	bool p30_wdt_paused;
+ };
+ 
+ struct sprd_pmic_data {
+@@ -198,6 +202,23 @@ static unsigned int p30_timeleft(struct watchdog_device *wd)
+ 	return ((again << 16) | lo) / 32768;
+ }
+ 
++static int p30_wdt_set_ctrl(struct regmap *map, unsigned int ctrl)
++{
++	unsigned int status;
++	int ret, lock_ret;
++
++	ret = regmap_read_poll_timeout(map, 0x50, status, !(status & BIT(4)),
++				       10, 10000);
++	if (ret)
++		return ret;
++	ret = regmap_write(map, 0x60, 0xe551);
++	if (ret)
++		return ret;
++	ret = regmap_write(map, 0x48, ctrl);
++	lock_ret = regmap_write(map, 0x60, 0);
++	return ret ?: lock_ret;
++}
++
+ static int p30_ping(struct watchdog_device *wd)
+ {
+ 	struct regmap *map = watchdog_get_drvdata(wd);
+@@ -208,7 +229,7 @@ static int p30_ping(struct watchdog_device *wd)
+ 				       10, 10000);
+ 	if (ret)
+ 		return ret;
+-	/* Same 300 s reload as the Android driver. Never change CTRL. */
++	/* Same 300 s reload as the Android driver. */
+ 	ret = regmap_write(map, 0x60, 0xe551);
+ 	if (ret)
+ 		return ret;
+@@ -231,8 +252,9 @@ static const struct watchdog_info p30_wdt_info = {
+ 	.options = WDIOF_KEEPALIVEPING,
+ };
+ 
+-static void p30_wdt_handoff(struct device *dev, struct regmap *map)
++static void p30_wdt_handoff(struct device *dev, struct sprd_pmic *ddata)
+ {
++	struct regmap *map = ddata->regmap;
+ 	struct watchdog_device *wd;
+ 	unsigned int ctrl;
+ 	int ret;
+@@ -253,8 +275,8 @@ static void p30_wdt_handoff(struct device *dev, struct regmap *map)
+ 	wd->max_hw_heartbeat_ms = 300000;
+ 	watchdog_set_drvdata(wd, map);
+ 	set_bit(WDOG_HW_RUNNING, &wd->status);
+-	/* Core serializes the final ping and restarts its worker on resume.
+-	 * The hardware itself still has a 300 second timeout. */
++	/* Core stops its worker on suspend; sprd_pmic_suspend pauses the HW
++	 * counter so sleeps beyond 300 s do not trigger a PMIC reset. */
+ 	watchdog_stop_ping_on_suspend(wd);
+ 	dev_info(dev, "P30 PMIC watchdog handoff at %u s left\n", p30_timeleft(wd));
+ 	ret = devm_watchdog_register_device(dev, wd);
+@@ -262,6 +284,8 @@ static void p30_wdt_handoff(struct device *dev, struct regmap *map)
+ 		dev_err(dev, "P30 PMIC watchdog register failed: %d\n", ret);
+ 		return;
+ 	}
++	ddata->p30_wdt = wd;
++	ddata->p30_wdt_ctrl = ctrl;
+ }
+ 
+ static int sprd_pmic_probe(struct spi_device *spi)
+@@ -342,7 +366,7 @@ static int sprd_pmic_probe(struct spi_device *spi)
+ 	}
+ 
+ 	if (pmic_type == PMIC_TYPE_SC2730)
+-		p30_wdt_handoff(&spi->dev, ddata->regmap);
++		p30_wdt_handoff(&spi->dev, ddata);
+ 
+ 	ret = devm_device_init_wakeup(&spi->dev);
+ 	if (ret)
+@@ -355,6 +379,21 @@ static int sprd_pmic_suspend(struct device *dev)
+ {
+ 	struct sprd_pmic *ddata = dev_get_drvdata(dev);
+ 
++	if (ddata->p30_wdt) {
++		unsigned int ctrl;
++		int ret = regmap_read(ddata->regmap, 0x48, &ctrl);
++
++		if (!ret && (ctrl & 0xa)) {
++			ddata->p30_wdt_ctrl = ctrl;
++			ddata->p30_wdt_suspend_left = p30_timeleft(ddata->p30_wdt);
++			ret = p30_wdt_set_ctrl(ddata->regmap, ctrl & ~0xa);
++			if (ret)
++				dev_err(dev, "P30 PMIC watchdog pause failed: %d\n", ret);
++			else
++				ddata->p30_wdt_paused = true;
++		}
++	}
++
+ 	if (device_may_wakeup(dev))
+ 		enable_irq_wake(ddata->irq);
+ 
+@@ -368,6 +407,25 @@ static int sprd_pmic_resume(struct device *dev)
+ 	if (device_may_wakeup(dev))
+ 		disable_irq_wake(ddata->irq);
+ 
++	if (ddata->p30_wdt && ddata->p30_wdt_paused) {
++		unsigned int held_left = p30_timeleft(ddata->p30_wdt);
++		int ret;
++
++		ret = p30_ping(ddata->p30_wdt);
++		if (ret)
++			dev_err(dev, "P30 PMIC watchdog reload failed: %d\n", ret);
++		ret = p30_wdt_set_ctrl(ddata->regmap, ddata->p30_wdt_ctrl);
++		if (ret)
++			dev_err(dev, "P30 PMIC watchdog resume failed: %d\n", ret);
++		else {
++			ddata->p30_wdt_paused = false;
++			dev_info(dev,
++				 "P30 PMIC watchdog resumed (held %u->%u s, reloaded %u s)\n",
++				 ddata->p30_wdt_suspend_left, held_left,
++				 p30_timeleft(ddata->p30_wdt));
++		}
++	}
++
+ 	return 0;
+ }
+ 
+-- 
+2.56.0
+

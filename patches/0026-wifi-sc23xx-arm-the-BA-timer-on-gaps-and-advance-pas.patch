@@ -1,0 +1,61 @@
+From bdb67ef27958fb14336aa1e5103df34e4fa2bf49 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 12:06:19 +0800
+Subject: [PATCH 26/61] wifi: sc23xx: arm the BA timer on gaps and advance past
+ released frames
+
+---
+ drivers/net/wireless/unisoc/reorder.c | 18 +++++++++++++-----
+ 1 file changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/reorder.c b/drivers/net/wireless/unisoc/reorder.c
+index 09976e9a3..704d0b6a1 100644
+--- a/drivers/net/wireless/unisoc/reorder.c
++++ b/drivers/net/wireless/unisoc/reorder.c
+@@ -75,12 +75,16 @@ static void reorder_insert(struct sc23xx_reorder_data *r, struct sk_buff *skb,
+ 		sc23xx_rx_now(r->sdev, skb);
+ 		if (last_msdu)
+ 			reorder_buf_advance(r, r->win_size, false);
+-		mod_timer(&r->timer, jiffies + SC23XX_BA_TIMEOUT);
+ 	} else {
+ 		u16 idx = (r->buf_pos + offset) % r->win_size;
+ 
+ 		INIT_LIST_HEAD(&skb->list);
+ 		list_add_tail(&skb->list, &r->buf[idx]);
++		/* The first frame after idle may already be beyond a hole.
++		 * Bound the wait from the first queued frame, not the last.
++		 */
++		if (!timer_pending(&r->timer))
++			mod_timer(&r->timer, jiffies + SC23XX_BA_TIMEOUT);
+ 	}
+ }
+ 
+@@ -94,8 +98,8 @@ static void reorder_timeout(struct timer_list *t)
+ 	if (!r->buf || timer_pending(&r->timer))
+ 		goto out;
+ 
+-	/* Drop all frames in the buffer, keeping the free space at the end. */
+-	count = r->win_size;
++	/* Find the last occupied slot beyond the missing sequence. */
++	count = r->win_size - 1;
+ 	while (count && list_empty(&r->buf[(r->buf_pos + count) % r->win_size]))
+ 		count--;
+ 
+@@ -103,8 +107,12 @@ static void reorder_timeout(struct timer_list *t)
+ 	if (!count)
+ 		goto out;
+ 
+-	wiphy_warn(r->sdev->wiphy, "timeout, some RX frames lost\n");
+-	reorder_buf_advance(r, count, true);
++	/* Advance past the final released sequence as well. Otherwise
++	 * the next in-order packet is queued behind a phantom hole.
++	 */
++	wiphy_dbg(r->sdev->wiphy, "RX reorder timeout, advancing %u slots\n",
++		  count + 1);
++	reorder_buf_advance(r, count + 1, true);
+ 
+ out:
+ 	spin_unlock_irq(&r->sdev->sta_lock);
+-- 
+2.56.0
+

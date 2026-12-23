@@ -1,0 +1,30 @@
+From 8c466d83e3a7b354c8e8c43908bbc26081cf7800 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 23:47:54 +0800
+Subject: [PATCH 61/61] trusty: virtio: select ARCH_HAS_DMA_OPS for custom
+ dma_ops
+
+trusty-virtio installs custom dev->dma_ops so trusty-ipc can pass
+tipc_msg_buf pointers through virtqueue scatterlists. On arm64,
+ARCH_HAS_DMA_OPS is only selected when CONFIG_XEN is enabled; without it
+set_dma_ops() is a no-op and Trusty overwrites struct tipc_msg_buf
+headers directly. Select ARCH_HAS_DMA_OPS directly in TRUSTY_VIRTIO.
+---
+ drivers/trusty/Kconfig | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/trusty/Kconfig b/drivers/trusty/Kconfig
+index fcde7f097..443a60e84 100644
+--- a/drivers/trusty/Kconfig
++++ b/drivers/trusty/Kconfig
+@@ -58,6 +58,7 @@ config TRUSTY_TEST
+ config TRUSTY_VIRTIO
+ 	tristate "Trusty virtio support"
+ 	select VIRTIO
++	select ARCH_HAS_DMA_OPS
+ 	default y
+ 	help
+ 	  Enable the Trusty virtio driver, which is responsible for management
+-- 
+2.56.0
+

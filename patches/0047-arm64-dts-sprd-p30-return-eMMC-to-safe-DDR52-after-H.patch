@@ -1,0 +1,30 @@
+From af13c766c25e215edc5370164bde2742f6859807 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 17:33:47 +0800
+Subject: [PATCH 47/61] arm64: dts: sprd: p30: return eMMC to safe DDR52 after
+ HS200 silent block shift
+
+---
+ arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+index 72439477e..436400b98 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+@@ -342,9 +342,10 @@ &usb {
+ &sdio3 {
+ 	vmmc-supply = <&reg_emmc>;
+ 	bus-width = <8>;
+-	max-frequency = <200000000>;
++	/* Keep safe DDR52 until HS200 concurrent-write silent block-offset
++	 * corruption (+8 KiB inode block shift) is root-caused off-rootfs. */
++	max-frequency = <52000000>;
+ 	mmc-ddr-1_8v;
+-	mmc-hs200-1_8v;
+ 	cap-mmc-hw-reset;
+ 	non-removable;
+ 	no-sd;
+-- 
+2.56.0
+

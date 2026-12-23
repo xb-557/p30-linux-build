@@ -1,0 +1,64 @@
+From 13aec4f77d96daf37db61a15c2f7c02b81588bf5 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 18:01:37 +0800
+Subject: [PATCH 48/61] mmc: sdhci-sprd: use barriered MMIO writew to flush
+ ADMA2 descriptors and fix r11 tuning period
+
+---
+ drivers/mmc/host/sdhci-sprd.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/mmc/host/sdhci-sprd.c b/drivers/mmc/host/sdhci-sprd.c
+index 1fd207853..42766fe7a 100644
+--- a/drivers/mmc/host/sdhci-sprd.c
++++ b/drivers/mmc/host/sdhci-sprd.c
+@@ -132,7 +132,7 @@ static inline u32 sdhci_sprd_readl(struct sdhci_host *host, int reg)
+ 	if (unlikely(reg == SDHCI_MAX_CURRENT))
+ 		return SDHCI_SPRD_MAX_CUR;
+ 
+-	return readl_relaxed(host->ioaddr + reg);
++	return readl(host->ioaddr + reg);
+ }
+ 
+ static inline void sdhci_sprd_writel(struct sdhci_host *host, u32 val, int reg)
+@@ -144,7 +144,7 @@ static inline void sdhci_sprd_writel(struct sdhci_host *host, u32 val, int reg)
+ 	if (unlikely(reg == SDHCI_SIGNAL_ENABLE || reg == SDHCI_INT_ENABLE))
+ 		val = val & SDHCI_SPRD_INT_SIGNAL_MASK;
+ 
+-	writel_relaxed(val, host->ioaddr + reg);
++	writel(val, host->ioaddr + reg);
+ }
+ 
+ static inline void sdhci_sprd_writew(struct sdhci_host *host, u16 val, int reg)
+@@ -153,7 +153,8 @@ static inline void sdhci_sprd_writew(struct sdhci_host *host, u16 val, int reg)
+ 	if (unlikely(reg == SDHCI_BLOCK_COUNT))
+ 		return;
+ 
+-	writew_relaxed(val, host->ioaddr + reg);
++	/* Non-relaxed writew() emits dmb oshst to flush ADMA2 descriptors before SDHCI_COMMAND. */
++	writew(val, host->ioaddr + reg);
+ }
+ 
+ static inline void sdhci_sprd_writeb(struct sdhci_host *host, u8 val, int reg)
+@@ -171,7 +172,7 @@ static inline void sdhci_sprd_writeb(struct sdhci_host *host, u8 val, int reg)
+ 			val |= SDHCI_HW_RESET_CARD;
+ 	}
+ 
+-	writeb_relaxed(val, host->ioaddr + reg);
++	writeb(val, host->ioaddr + reg);
+ }
+ 
+ static inline void sdhci_sprd_sd_clk_off(struct sdhci_host *host)
+@@ -762,7 +763,8 @@ static int sdhci_sprd_tuning(struct mmc_host *mmc, struct mmc_card *card,
+ 	if (use_dll_period) {
+ 		u32 dll_cnt = sdhci_readl(host, SDHCI_SPRD_REG_32_DLL_STS0) & 0xff;
+ 
+-		period = (sprd_host->version > 0xa) ? (dll_cnt << 1) : dll_cnt;
++		/* sprd,sdhci-r11 reports half-period tap count in DLL_STS0[7:0]. */
++		period = dll_cnt << 1;
+ 		if (period <= 0 || period > SDHCI_SPRD_MAX_RANGE + 1)
+ 			period = SDHCI_SPRD_MAX_RANGE + 1;
+ 		total = min_t(int, (period * 150) / 100, SDHCI_SPRD_MAX_RANGE + 1);
+-- 
+2.56.0
+

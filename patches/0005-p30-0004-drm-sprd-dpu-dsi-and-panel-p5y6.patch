@@ -1,0 +1,233 @@
+From 8c2467db7d6ffbfc2c156060f815bd21a4eea6d9 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:10:00 +0800
+Subject: [PATCH 05/61] p30: 0004-drm-sprd-dpu-dsi-and-panel-p5y6
+
+---
+ drivers/gpu/drm/panel/Makefile  |  1 +
+ drivers/gpu/drm/sprd/Kconfig    |  1 +
+ drivers/gpu/drm/sprd/sprd_dpu.c | 71 +++++++++++++++++++++++----------
+ drivers/gpu/drm/sprd/sprd_dsi.c | 19 ++++++++-
+ 4 files changed, 71 insertions(+), 21 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index 1d869982b..9ec07f008 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -129,3 +129,4 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
++obj-y += panel-p5y6.o
+diff --git a/drivers/gpu/drm/sprd/Kconfig b/drivers/gpu/drm/sprd/Kconfig
+index 828384d42..bc72e2965 100644
+--- a/drivers/gpu/drm/sprd/Kconfig
++++ b/drivers/gpu/drm/sprd/Kconfig
+@@ -3,6 +3,7 @@ config DRM_SPRD
+ 	depends on ARCH_SPRD || COMPILE_TEST
+ 	depends on DRM && OF
+ 	select DRM_BRIDGE_CONNECTOR
++	select DRM_CLIENT_SELECTION
+ 	select DRM_DISPLAY_HELPER
+ 	select DRM_GEM_DMA_HELPER
+ 	select DRM_KMS_HELPER
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
+index 5bb0b7946..087708b6e 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.c
++++ b/drivers/gpu/drm/sprd/sprd_dpu.c
+@@ -139,14 +139,25 @@ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
+ 	return 0;
+ }
+ 
++static DEFINE_SPINLOCK(p30_dpu_irq_lock);
++
++static void p30_dpu_irq_update(struct dpu_context *ctx, u32 mask, u32 value)
++{
++	unsigned long flags;
++	u32 old;
++
++	spin_lock_irqsave(&p30_dpu_irq_lock, flags);
++	old = readl(ctx->base + REG_DPU_INT_EN);
++	writel((old & ~mask) | (value & mask), ctx->base + REG_DPU_INT_EN);
++	spin_unlock_irqrestore(&p30_dpu_irq_lock, flags);
++}
++
+ static int dpu_wait_update_done(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 	int rc;
+ 
+-	ctx->evt_update = false;
+-
+-	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_update,
++	rc = wait_event_interruptible_timeout(ctx->wait_queue, READ_ONCE(ctx->evt_update),
+ 					      msecs_to_jiffies(500));
+ 
+ 	if (!rc) {
+@@ -381,11 +392,12 @@ static void sprd_dpu_flip(struct sprd_dpu *dpu)
+ 	/* update trigger and wait */
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI) {
+ 		if (!ctx->stopped) {
++			WRITE_ONCE(ctx->evt_update, false);
+ 			dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_REG_UPDATE);
+ 			dpu_wait_update_done(dpu);
+ 		}
+ 
+-		dpu_reg_set(ctx, REG_DPU_INT_EN, BIT_DPU_INT_ERR);
++		p30_dpu_irq_update(ctx, BIT_DPU_INT_ERR, BIT_DPU_INT_ERR);
+ 	} else if (ctx->if_type == SPRD_DPU_IF_EDPI) {
+ 		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_RUN);
+ 
+@@ -439,22 +451,17 @@ static void sprd_dpu_init(struct sprd_dpu *dpu)
+ 		int_mask |= BIT_DPU_INT_TE;
+ 	}
+ 
+-	writel(int_mask, ctx->base + REG_DPU_INT_EN);
++	p30_dpu_irq_update(ctx, ~0U, int_mask);
+ 
+-	/*
+-	 * The DPU is usually enabled by the bootloader to show
+-	 * a splash screen. Stop it here when the kernel initializes
+-	 * the display.
+-	 */
+-	if (!ctx->stopped)
+-		sprd_dpu_stop(dpu);
++	/* Keep video scanout alive through the first commit. */
++	ctx->stopped = false;
+ }
+ 
+ static void sprd_dpu_fini(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 
+-	writel(0x00, ctx->base + REG_DPU_INT_EN);
++	p30_dpu_irq_update(ctx, ~0U, 0);
+ 	writel(0xff, ctx->base + REG_DPU_INT_CLR);
+ }
+ 
+@@ -684,7 +691,7 @@ static int sprd_crtc_enable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 
+-	dpu_reg_set(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
++	p30_dpu_irq_update(&dpu->ctx, BIT_DPU_INT_VSYNC, BIT_DPU_INT_VSYNC);
+ 
+ 	return 0;
+ }
+@@ -693,7 +700,7 @@ static void sprd_crtc_disable_vblank(struct drm_crtc *crtc)
+ {
+ 	struct sprd_dpu *dpu = to_sprd_crtc(crtc);
+ 
+-	dpu_reg_clr(&dpu->ctx, REG_DPU_INT_EN, BIT_DPU_INT_VSYNC);
++	p30_dpu_irq_update(&dpu->ctx, BIT_DPU_INT_VSYNC, 0);
+ }
+ 
+ static const struct drm_crtc_helper_funcs sprd_crtc_helper_funcs = {
+@@ -750,6 +757,7 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 	u32 reg_val, int_mask = 0;
+ 
+ 	reg_val = readl(ctx->base + REG_DPU_INT_STS);
++	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
+ 
+ 	/* disable err interrupt */
+ 	if (reg_val & BIT_DPU_INT_ERR) {
+@@ -759,7 +767,7 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 
+ 	/* dpu update done isr */
+ 	if (reg_val & BIT_DPU_INT_UPDATE_DONE) {
+-		ctx->evt_update = true;
++		WRITE_ONCE(ctx->evt_update, true);
+ 		wake_up_interruptible_all(&ctx->wait_queue);
+ 	}
+ 
+@@ -772,8 +780,8 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 	if (reg_val & BIT_DPU_INT_VSYNC)
+ 		drm_crtc_handle_vblank(&dpu->base);
+ 
+-	writel(reg_val, ctx->base + REG_DPU_INT_CLR);
+-	dpu_reg_clr(ctx, REG_DPU_INT_EN, int_mask);
++	if (int_mask)
++		p30_dpu_irq_update(ctx, int_mask, 0);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -801,8 +809,31 @@ static int sprd_dpu_context_init(struct sprd_dpu *dpu,
+ 		return PTR_ERR(ctx->clk);
+ 	}
+ 
+-	/* disable and clear interrupts before register dpu IRQ. */
+-	writel(0x00, ctx->base + REG_DPU_INT_EN);
++	/* LK already selected the P5Y6 pixel clock. Keep it running. */
++    {
++        static const char * const names[] = { "dispc", "dpi", "dsi-iso-en", "dsi-div6" };
++        unsigned int i;
++
++        for (i = 0; i < ARRAY_SIZE(names); i++) {
++            struct clk *clk = devm_clk_get_enabled(dev, names[i]);
++
++            if (IS_ERR(clk))
++                return dev_err_probe(dev, PTR_ERR(clk), "clock %s failed\n", names[i]);
++            if (i == 1 && clk_get_rate(clk) != 76800000) {
++                ret = clk_set_rate(clk, 76800000);
++                if (ret)
++                    return dev_err_probe(dev, ret, "DPI clock rate\n");
++            }
++            dev_info(dev, "%s rate %lu\n", names[i], clk_get_rate(clk));
++        }
++    }
++
++    dev_info(dev, "LK DPU ctrl=%x cfg=%x size=%x dpi=%x h=%x v=%x\n",
++             readl(ctx->base + REG_DPU_CTRL), readl(ctx->base + REG_DPU_CFG0),
++             readl(ctx->base + REG_PANEL_SIZE), readl(ctx->base + REG_DPI_CTRL),
++             readl(ctx->base + REG_DPI_H_TIMING), readl(ctx->base + REG_DPI_V_TIMING));
++    /* disable and clear interrupts before register dpu IRQ. */
++	p30_dpu_irq_update(ctx, ~0U, 0);
+ 	writel(0xff, ctx->base + REG_DPU_INT_CLR);
+ 
+ 	ret = devm_request_irq(dev, ctx->irq, sprd_dpu_isr,
+diff --git a/drivers/gpu/drm/sprd/sprd_dsi.c b/drivers/gpu/drm/sprd/sprd_dsi.c
+index 0edb626eb..716283355 100644
+--- a/drivers/gpu/drm/sprd/sprd_dsi.c
++++ b/drivers/gpu/drm/sprd/sprd_dsi.c
+@@ -827,12 +827,25 @@ static void sprd_dsi_bridge_mode_set(struct drm_bridge *bridge,
+ 	drm_display_mode_to_videomode(adj_mode, &dsi->ctx.vm);
+ }
+ 
++static bool p30_keep_dsi;
++static bool p30_boot_handoff = true;
+ static void sprd_dsi_bridge_pre_enable(struct drm_bridge *bridge)
+ {
+ 	struct sprd_dsi *dsi = bridge_to_dsi(bridge);
+ 	struct dsi_context *ctx = &dsi->ctx;
+ 
+ 	clk_prepare_enable(ctx->clk);
++	if (p30_boot_handoff) {
++		p30_boot_handoff = false;
++		p30_keep_dsi = !!(readl(ctx->base + 4) & 1);
++		pr_info("P30 DSI boot handoff rst=%x ver=%x keep=%d\n",
++			readl(ctx->base + 4), readl(ctx->base), p30_keep_dsi);
++	} else {
++		p30_keep_dsi = false;
++	}
++	if (p30_keep_dsi)
++		return;
++
+ 
+ 	sprd_dsi_init(ctx);
+ 	if (ctx->work_mode == DSI_MODE_VIDEO)
+@@ -854,7 +867,11 @@ static void sprd_dsi_bridge_enable(struct drm_bridge *bridge)
+ 	struct sprd_dsi *dsi = bridge_to_dsi(bridge);
+ 	struct dsi_context *ctx = &dsi->ctx;
+ 
+-	sprd_dsi_set_work_mode(ctx, ctx->work_mode);
++	if (p30_keep_dsi) {
++        sprd_dpu_run(to_sprd_crtc(dsi->encoder.crtc));
++        return;
++    }
++    sprd_dsi_set_work_mode(ctx, ctx->work_mode);
+ 	sprd_dsi_state_reset(ctx);
+ 
+ 	if (dsi->slave->mode_flags & MIPI_DSI_CLOCK_NON_CONTINUOUS) {
+-- 
+2.56.0
+

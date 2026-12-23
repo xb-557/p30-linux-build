@@ -1,0 +1,101 @@
+From db792f4d04ebc04b5304268032ee49a9f4f18f7e Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:25:43 +0800
+Subject: [PATCH 16/61] misc/vsp & drm/sprd: reset VSP on abnormal release and
+ harden DPU evt_stop
+
+---
+ drivers/gpu/drm/sprd/sprd_dpu.c |  7 ++++---
+ drivers/misc/sprd_vsp.c         | 15 ++++++++++++---
+ 2 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
+index 087708b6e..ab3e96bb1 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.c
++++ b/drivers/gpu/drm/sprd/sprd_dpu.c
+@@ -125,9 +125,9 @@ static int dpu_wait_stop_done(struct sprd_dpu *dpu)
+ 	if (ctx->stopped)
+ 		return 0;
+ 
+-	rc = wait_event_interruptible_timeout(ctx->wait_queue, ctx->evt_stop,
++	rc = wait_event_interruptible_timeout(ctx->wait_queue, READ_ONCE(ctx->evt_stop),
+ 					      msecs_to_jiffies(500));
+-	ctx->evt_stop = false;
++	WRITE_ONCE(ctx->evt_stop, false);
+ 
+ 	ctx->stopped = true;
+ 
+@@ -502,6 +502,7 @@ void sprd_dpu_stop(struct sprd_dpu *dpu)
+ {
+ 	struct dpu_context *ctx = &dpu->ctx;
+ 
++	WRITE_ONCE(ctx->evt_stop, false);
+ 	if (ctx->if_type == SPRD_DPU_IF_DPI)
+ 		dpu_reg_set(ctx, REG_DPU_CTRL, BIT_DPU_STOP);
+ 
+@@ -773,7 +774,7 @@ static irqreturn_t sprd_dpu_isr(int irq, void *data)
+ 
+ 	/* dpu stop done isr */
+ 	if (reg_val & BIT_DPU_INT_DONE) {
+-		ctx->evt_stop = true;
++		WRITE_ONCE(ctx->evt_stop, true);
+ 		wake_up_interruptible_all(&ctx->wait_queue);
+ 	}
+ 
+diff --git a/drivers/misc/sprd_vsp.c b/drivers/misc/sprd_vsp.c
+index 77dda1923..bb8c0b088 100644
+--- a/drivers/misc/sprd_vsp.c
++++ b/drivers/misc/sprd_vsp.c
+@@ -148,7 +148,7 @@ static irqreturn_t sprd_vsp_isr(int irq, void *data)
+ 
+ 	sprd_vsp_clr_int_mask(vsp);
+ 	vsp->int_status = sts;
+-	vsp->irq_done = 1;
++	WRITE_ONCE(vsp->irq_done, 1);
+ 	atomic_inc(&vsp->irq_count);
+ 	wake_up_interruptible_all(&vsp->wait_done);
+ 	return IRQ_HANDLED;
+@@ -426,16 +426,17 @@ static long sprd_vsp_ioctl(struct file *filp, unsigned int cmd,
+ 		if (!fh->enabled)
+ 			return -EINVAL;
+ 		rem = wait_event_interruptible_timeout(vsp->wait_done,
+-						       vsp->irq_done != 0,
++						       READ_ONCE(vsp->irq_done) != 0,
+ 						       msecs_to_jiffies(1000));
+ 		if (rem < 0)
+ 			return rem;
+ 		if (rem == 0) {
+ 			sprd_vsp_clr_int_mask(vsp);
++			WRITE_ONCE(vsp->irq_done, 0);
+ 			return -ETIMEDOUT;
+ 		}
+ 		val = vsp->int_status & ~BIT(30);
+-		vsp->irq_done = 0;
++		WRITE_ONCE(vsp->irq_done, 0);
+ 		return put_user(val, (u32 __user *)arg);
+ 
+ 	case VPU_RESET:
+@@ -547,12 +548,20 @@ static int sprd_vsp_release(struct inode *inode, struct file *filp)
+ 	}
+ 
+ 	if (fh->enabled) {
++		if (fh->acquired) {
++			/* Process exited while owning VSP hardware: reset before release. */
++			sprd_vsp_clr_int_mask(vsp);
++			sprd_vsp_hw_reset(vsp);
++		}
++		WRITE_ONCE(vsp->irq_done, 0);
++		vsp->int_status = 0;
+ 		fh->enabled = false;
+ 		if (vsp->active_fh == fh)
+ 			WRITE_ONCE(vsp->active_fh, NULL);
+ 		sprd_vsp_clk_disable(vsp);
+ 	}
+ 	if (fh->acquired) {
++		WRITE_ONCE(vsp->irq_done, 0);
+ 		fh->acquired = false;
+ 		up(&vsp->hw_sem);
+ 	}
+-- 
+2.56.0
+

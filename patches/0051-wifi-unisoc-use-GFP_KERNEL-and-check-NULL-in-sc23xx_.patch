@@ -1,0 +1,72 @@
+From 1b0a6d36859904d6aed94b5a4f96259d57a348fc Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 20:08:32 +0800
+Subject: [PATCH 51/61] wifi: unisoc: use GFP_KERNEL and check NULL in
+ sc23xx_alloc_rx_buf
+
+sc23xx_alloc_rx_buf() runs in the sleepable sc23xx_sipc_tx_task kthread and already uses GFP_KERNEL for sc23xx_buf, yet called GFP_ATOMIC dev_alloc_skb() without checking for NULL before skb_put(). Under memory/swap pressure this caused a NULL pointer dereference in skb_put() that killed the SIPC TX/RX refill thread and permanently wedged wlan0. Switch to __dev_alloc_skb(..., GFP_KERNEL), free buf and return NULL on failure, and back off briefly in sc23xx_sipc_tx_task() if RX refill makes no progress under extreme memory pressure.
+---
+ drivers/net/wireless/unisoc/sipc.c | 8 ++++++++
+ drivers/net/wireless/unisoc/txrx.c | 6 +++++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/wireless/unisoc/sipc.c b/drivers/net/wireless/unisoc/sipc.c
+index 60ac0e9c2..731f7d0ee 100644
+--- a/drivers/net/wireless/unisoc/sipc.c
++++ b/drivers/net/wireless/unisoc/sipc.c
+@@ -58,6 +58,7 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 	struct sc23xx_tx_addr_list *tx_list;
+ 	struct sc23xx_rx_addr_free_list *rx_list;
+ 	unsigned int len;
++	bool progressed;
+ 	int ret;
+ 
+ 	tx_list = kzalloc(sizeof(*tx_list) + SC23XX_SIPC_MAX_TX_BUF_ADDRS *
+@@ -99,8 +100,11 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 			continue;
+ 		}
+ 
++		progressed = false;
++
+ 		if (!sc23xx_rx_fill_addr_list(sdev, rx_list, &len,
+ 					      SC23XX_SIPC_MAX_RX_BUF_ADDRS)) {
++			progressed = true;
+ 			ret = rpmsg_send(sipc_priv->data0, rx_list, len);
+ 			if (ret)
+ 				wiphy_err(sdev->wiphy, "rx refill failed: %d\n",
+@@ -109,11 +113,15 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 
+ 		if (!sc23xx_tx_fill_addr_list(sdev, tx_list, &len,
+ 					      SC23XX_SIPC_MAX_TX_BUF_ADDRS)) {
++			progressed = true;
+ 			ret = rpmsg_send(sipc_priv->data0, tx_list, len);
+ 			if (ret)
+ 				wiphy_err(sdev->wiphy, "data tx failed: %d\n",
+ 					  ret);
+ 		}
++
++		if (!progressed && sc23xx_rx_fill_needed(sdev))
++			schedule_timeout_interruptible(msecs_to_jiffies(20));
+ 	}
+ 
+ 	kfree(rx_list);
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index 14ba8bd69..a45941003 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -582,7 +582,11 @@ static struct sc23xx_buf *sc23xx_alloc_rx_buf(struct sc23xx_dev *sdev)
+ 
+ 	INIT_HLIST_NODE(&buf->hashnode);
+ 
+-	buf->skb = dev_alloc_skb(SC23XX_MAX_DATA_RXLEN);
++	buf->skb = __dev_alloc_skb(SC23XX_MAX_DATA_RXLEN, GFP_KERNEL);
++	if (!buf->skb) {
++		kfree(buf);
++		return NULL;
++	}
+ 	skb_put(buf->skb, SC23XX_MAX_DATA_RXLEN);
+ 	dma_addr = dma_map_single(dev, buf->skb->data,
+ 				  SC23XX_MAX_DATA_RXLEN,
+-- 
+2.56.0
+

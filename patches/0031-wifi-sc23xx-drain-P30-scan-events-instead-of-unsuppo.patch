@@ -1,0 +1,53 @@
+From 901fd7c220a429e74ae52b29633667645948214d Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 12:34:52 +0800
+Subject: [PATCH 31/61] wifi: sc23xx: drain P30 scan events instead of
+ unsupported firmware abort
+
+---
+ drivers/net/wireless/unisoc/cmd.c | 8 ++++++++
+ drivers/net/wireless/unisoc/vif.c | 2 ++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 4899c3d9c..0db19ec31 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "cmd.h"
++#include <linux/of.h>
+ #include "txrx.h"
+ #include "vif.h"
+ 
+@@ -553,6 +554,13 @@ int sc23xx_cmd_abort_scan(struct sc23xx_vif *vif)
+ 	struct sc23xx_req_scan *req;
+ 	struct sk_buff *skb;
+ 
++	/* P30 firmware rejects the abort form of CMD_SCAN. The normal
++	 * completion event has no request ID, so drain it before cfg80211
++	 * can start a new scan. The existing watchdog bounds that wait.
++	 */
++	if (of_machine_is_compatible("teclast,p30"))
++		return 0;
++
+ 	skb = sc23xx_cmd_alloc_skb(CMD_SCAN, sizeof(*req), vif->idx);
+ 	if (!skb)
+ 		return -ENOMEM;
+diff --git a/drivers/net/wireless/unisoc/vif.c b/drivers/net/wireless/unisoc/vif.c
+index 6dad8fc37..74361e644 100644
+--- a/drivers/net/wireless/unisoc/vif.c
++++ b/drivers/net/wireless/unisoc/vif.c
+@@ -98,6 +98,8 @@ static int sc23xx_close(struct net_device *ndev)
+ 
+ 	flush_work(&vif->sdev->special_tx_work);
+ 	flush_workqueue(vif->sdev->evt_wq);
++	cancel_delayed_work_sync(&vif->scan_timeout);
++	sc23xx_notify_scan_done(vif, true);
+ 	cancel_work_sync(&vif->mc_work);
+ 	ret = sc23xx_cmd_close(vif);
+ 	if (ret)
+-- 
+2.56.0
+

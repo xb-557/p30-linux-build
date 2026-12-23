@@ -1,0 +1,33 @@
+From bdbbc85955fc5a3b374af7206ebab12c44e3da05 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 14:28:16 +0800
+Subject: [PATCH 35/61] usb: musb: sprd_dma: reset DMA channel on abort for
+ post-suspend ACM recovery
+
+---
+ drivers/usb/musb/sprd_dma.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/drivers/usb/musb/sprd_dma.c b/drivers/usb/musb/sprd_dma.c
+index 4d218d164..15e9a71bf 100644
+--- a/drivers/usb/musb/sprd_dma.c
++++ b/drivers/usb/musb/sprd_dma.c
+@@ -238,8 +238,15 @@ static int dma_channel_abort(struct dma_channel *channel)
+ 			musb_writew(mbase, offset, csr);
+ 		}
+ 
++		musb_writel(mbase, MUSB_DMA_CHN_PAUSE(bchannel), CHN_CLR);
++		musb_writel(mbase, MUSB_DMA_CHN_CFG(bchannel), 0);
++		musb_writel(mbase, MUSB_DMA_CHN_INTR(bchannel),
++			    CHN_LLIST_INT_CLR | CHN_START_INT_CLR |
++			    CHN_FRAG_INT_CLR | CHN_BLK_INT_CLR |
++			    CHN_USBRX_LAST_INT_CLR);
+ 		musb_writel(mbase, MUSB_DMA_CHN_LLIST_PTR(bchannel), 0);
+ 		musb_writel(mbase, MUSB_DMA_CHN_ADDR(bchannel), 0);
++		musb_writel(mbase, MUSB_DMA_CHN_ADDR_H(bchannel), 0);
+ 		channel->status = MUSB_DMA_STATUS_FREE;
+ 	}
+ 
+-- 
+2.56.0
+

@@ -1,0 +1,132 @@
+From cb065643a668c981418edab49539b7c9f0ced2e9 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 17:19:37 +0800
+Subject: [PATCH 44/61] usb: musb: sprd: support role-switch-default-mode and
+ optional vbus regulator
+
+---
+ drivers/usb/musb/sprd.c | 62 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/musb/sprd.c b/drivers/usb/musb/sprd.c
+index 672c948aa..c7c662c39 100644
+--- a/drivers/usb/musb/sprd.c
++++ b/drivers/usb/musb/sprd.c
+@@ -10,7 +10,9 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/usb/role.h>
++#include <linux/workqueue.h>
+ #include "musb_core.h"
+ #include "sprd_dma.h"
+ 
+@@ -20,10 +22,36 @@ struct sprd_glue {
+ 	struct platform_device *musb_pdev;
+ 	struct phy *phy;
+ 	struct clk *clk;
++	struct regulator *vbus;
++	struct work_struct vbus_work;
++	bool vbus_want;
++	bool vbus_enabled;
+ 	enum usb_role role;
++	enum usb_role default_role;
+ 	struct usb_role_switch *role_sw;
+ };
+ 
++static void sprd_vbus_work(struct work_struct *work)
++{
++	struct sprd_glue *glue = container_of(work, struct sprd_glue, vbus_work);
++	bool want = READ_ONCE(glue->vbus_want);
++
++	if (!glue->vbus || want == glue->vbus_enabled)
++		return;
++
++	if (want) {
++		int ret = regulator_enable(glue->vbus);
++
++		if (ret)
++			dev_err(glue->dev, "failed to enable vbus: %d\n", ret);
++		else
++			glue->vbus_enabled = true;
++	} else {
++		regulator_disable(glue->vbus);
++		glue->vbus_enabled = false;
++	}
++}
++
+ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
+ {
+ 	struct musb *musb = glue->musb;
+@@ -40,12 +68,20 @@ static int sprd_otg_switch_set(struct sprd_glue *glue, enum usb_role role)
+ 		devctl &= ~MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+ 		phy_power_off(glue->phy);
++		if (glue->vbus) {
++			WRITE_ONCE(glue->vbus_want, false);
++			schedule_work(&glue->vbus_work);
++		}
+ 		/* wait for disconnect event */
+ 		msleep(20);
+ 	}
+ 
+ 	switch (role) {
+ 	case USB_ROLE_HOST:
++		if (glue->vbus) {
++			WRITE_ONCE(glue->vbus_want, true);
++			schedule_work(&glue->vbus_work);
++		}
+ 		musb->is_active = 1;
+ 		musb_set_state(musb, OTG_STATE_A_IDLE);
+ 		MUSB_HST_MODE(musb);
+@@ -141,7 +177,7 @@ static int sprd_musb_set_mode(struct musb *musb, u8 mode)
+ 		new_role = USB_ROLE_DEVICE;
+ 		break;
+ 	case MUSB_OTG:
+-		new_role = USB_ROLE_NONE;
++		new_role = glue->default_role;
+ 		break;
+ 	default:
+ 		dev_err(glue->dev, "Invalid mode request\n");
+@@ -188,6 +224,11 @@ static int sprd_musb_exit(struct musb *musb)
+ 	struct sprd_glue *glue = dev_get_drvdata(dev->parent);
+ 
+ 	sprd_otg_switch_set(glue, USB_ROLE_NONE);
++	cancel_work_sync(&glue->vbus_work);
++	if (glue->vbus && glue->vbus_enabled) {
++		regulator_disable(glue->vbus);
++		glue->vbus_enabled = false;
++	}
+ 	sprd_otg_switch_exit(glue);
+ 	phy_exit(glue->phy);
+ 	clk_disable_unprepare(glue->clk);
+@@ -293,6 +334,25 @@ static int sprd_musb_probe(struct platform_device *pdev)
+ 		pdata->mode = USB_DR_MODE_PERIPHERAL;
+ 
+ 	glue->role = USB_ROLE_NONE;
++	glue->default_role = USB_ROLE_NONE;
++	if (pdata->mode == USB_DR_MODE_OTG) {
++		enum usb_dr_mode def = usb_get_role_switch_default_mode(dev);
++
++		if (def == USB_DR_MODE_PERIPHERAL)
++			glue->default_role = USB_ROLE_DEVICE;
++		else if (def == USB_DR_MODE_HOST)
++			glue->default_role = USB_ROLE_HOST;
++	}
++
++	INIT_WORK(&glue->vbus_work, sprd_vbus_work);
++	glue->vbus = devm_regulator_get_optional(dev, "vbus");
++	if (IS_ERR(glue->vbus)) {
++		ret = PTR_ERR(glue->vbus);
++		if (ret == -ENODEV)
++			glue->vbus = NULL;
++		else
++			return dev_err_probe(dev, ret, "failed to get vbus\n");
++	}
+ 
+ 	glue->phy = devm_of_phy_get_by_index(dev, dev->of_node, 0);
+ 	if (IS_ERR(glue->phy)) {
+-- 
+2.56.0
+

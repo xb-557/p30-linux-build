@@ -1,0 +1,70 @@
+From 74466d3b0ae7bd2d7d26fbb075d7408ab38e2f6b Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Tue, 22 Dec 2026 19:11:54 +0800
+Subject: [PATCH 55/61] drm/panfrost & drm/sprd: enable timeline syncobj and
+ plane prepare_fb
+
+Advertise DRIVER_SYNCOBJ_TIMELINE on Panfrost and DRIVER_SYNCOBJ |
+DRIVER_SYNCOBJ_TIMELINE on sprd-drm so Wayland compositors (Denial/Smithay)
+can use DRM_IOCTL_SYNCOBJ_EVENTFD and linux-drm-syncobj-v1 explicit sync.
+
+Wire drm_gem_plane_helper_prepare_fb into sprd_plane_helper_funcs so DPU
+atomic commits wait on implicit dma-buf and explicit IN_FENCE_FD fences
+before scanning out GPU-rendered frames.
+---
+ drivers/gpu/drm/panfrost/panfrost_drv.c | 3 ++-
+ drivers/gpu/drm/sprd/sprd_dpu.c         | 2 ++
+ drivers/gpu/drm/sprd/sprd_drm.c         | 3 ++-
+ 3 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index 0c423f9a8..438975c95 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -932,7 +932,8 @@ static void panfrost_debugfs_init(struct drm_minor *minor)
+  *	   DRM_PANFROST_PARAM_SELECTED_COHERENCY
+  */
+ static const struct drm_driver panfrost_drm_driver = {
+-	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ,
++	.driver_features	= DRIVER_RENDER | DRIVER_GEM | DRIVER_SYNCOBJ |
++				  DRIVER_SYNCOBJ_TIMELINE,
+ 	.open			= panfrost_open,
+ 	.postclose		= panfrost_postclose,
+ 	.show_fdinfo		= panfrost_show_fdinfo,
+diff --git a/drivers/gpu/drm/sprd/sprd_dpu.c b/drivers/gpu/drm/sprd/sprd_dpu.c
+index ab3e96bb1..d0199218d 100644
+--- a/drivers/gpu/drm/sprd/sprd_dpu.c
++++ b/drivers/gpu/drm/sprd/sprd_dpu.c
+@@ -18,6 +18,7 @@
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_gem_atomic_helper.h>
+ 
+ #include "sprd_drm.h"
+ #include "sprd_dpu.h"
+@@ -578,6 +579,7 @@ static void sprd_plane_create_properties(struct sprd_plane *plane, int index)
+ }
+ 
+ static const struct drm_plane_helper_funcs sprd_plane_helper_funcs = {
++	.prepare_fb = drm_gem_plane_helper_prepare_fb,
+ 	.atomic_check = sprd_plane_atomic_check,
+ 	.atomic_update = sprd_plane_atomic_update,
+ 	.atomic_disable = sprd_plane_atomic_disable,
+diff --git a/drivers/gpu/drm/sprd/sprd_drm.c b/drivers/gpu/drm/sprd/sprd_drm.c
+index e15ee6a31..ae586f059 100644
+--- a/drivers/gpu/drm/sprd/sprd_drm.c
++++ b/drivers/gpu/drm/sprd/sprd_drm.c
+@@ -55,7 +55,8 @@ static void sprd_drm_mode_config_init(struct drm_device *drm)
+ DEFINE_DRM_GEM_DMA_FOPS(sprd_drm_fops);
+ 
+ static struct drm_driver sprd_drm_drv = {
+-	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
++	.driver_features	= DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC |
++				  DRIVER_SYNCOBJ | DRIVER_SYNCOBJ_TIMELINE,
+ 	.fops			= &sprd_drm_fops,
+ 
+ 	/* GEM Operations */
+-- 
+2.56.0
+

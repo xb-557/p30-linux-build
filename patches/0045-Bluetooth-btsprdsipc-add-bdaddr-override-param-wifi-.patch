@@ -1,0 +1,77 @@
+From a18d8f1cf8193a139ab6f0fec16a0848bb40c808 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 17:21:13 +0800
+Subject: [PATCH 45/61] Bluetooth: btsprdsipc: add bdaddr override param; wifi:
+ sc23xx: skip empty AP IEs
+
+---
+ drivers/bluetooth/btsprdsipc.c    | 32 +++++++++++++++++++++++++++++++
+ drivers/net/wireless/unisoc/cmd.c |  2 ++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/drivers/bluetooth/btsprdsipc.c b/drivers/bluetooth/btsprdsipc.c
+index 731da2a3a..fdc317e81 100644
+--- a/drivers/bluetooth/btsprdsipc.c
++++ b/drivers/bluetooth/btsprdsipc.c
+@@ -19,6 +19,34 @@
+ static bool p30_enable;
+ module_param(p30_enable, bool, 0600);
+ 
++static char *p30_bdaddr;
++module_param_named(bdaddr, p30_bdaddr, charp, 0600);
++
++static bool btsprdsipc_parse_bdaddr(const char *str, bdaddr_t *addr)
++{
++	unsigned int b[6];
++	int i, n = 0;
++
++	if (!str || !*str)
++		return false;
++
++	if (sscanf(str, "%2x:%2x:%2x:%2x:%2x:%2x%n",
++		   &b[5], &b[4], &b[3], &b[2], &b[1], &b[0], &n) != 6 ||
++	    n != 17 || (str[n] && str[n] != '\n' && str[n] != '\r'))
++		return false;
++
++	/* Reject multicast or all-zero addresses (b[5] is MSB). */
++	if (b[5] & 0x01)
++		return false;
++	if (!(b[0] | b[1] | b[2] | b[3] | b[4] | b[5]))
++		return false;
++
++	for (i = 0; i < 6; i++)
++		addr->b[i] = b[i];
++
++	return true;
++}
++
+ struct btsprdsipc {
+ 	struct hci_dev *hdev;
+ 	struct hci_uart hu;
+@@ -211,6 +239,10 @@ static int btsprdsipc_probe(struct rpmsg_device *rpdev)
+ 	hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
+ 	hci_set_quirk(hdev, HCI_QUIRK_P30_SKIP_LINK_POLICY);
+ 
++	if (btsprdsipc_parse_bdaddr(p30_bdaddr, &hdev->public_addr))
++		dev_info(&rpdev->dev, "using configured BD_ADDR %pMR\n",
++			 &hdev->public_addr);
++
+ 	ret = hci_register_dev(hdev);
+ 	if (ret < 0)
+ 		goto hci_free_dev;
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 14db13650..9fc151777 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -1453,6 +1453,8 @@ static int sc23xx_ap_ie(struct sc23xx_vif *vif, u8 type, const u8 *ie, size_t le
+ {
+ 	if (!ie)
+ 		return len ? -EINVAL : 0;
++	if (!len)
++		return 0;
+ 	if (len > 1500)
+ 		return -EMSGSIZE;
+ 	return sc23xx_cmd_set_ie(vif, type, ie, len);
+-- 
+2.56.0
+

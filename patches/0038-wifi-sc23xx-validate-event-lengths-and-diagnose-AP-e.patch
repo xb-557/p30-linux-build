@@ -1,0 +1,91 @@
+From 928869d225db02f50c36679253819537f422c1d6 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 15:30:52 +0800
+Subject: [PATCH 38/61] wifi: sc23xx: validate event lengths and diagnose AP
+ event drops
+
+---
+ drivers/net/wireless/unisoc/cmd.c | 32 +++++++++++++++++++++++--------
+ 1 file changed, 24 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 0db19ec31..9b777708a 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -1374,6 +1374,8 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 		return;
+ 	}
+ 
++	pr_info_ratelimited("sc23xx: LUT ctx=%u action=%u index=%u\n",
++			    hdr->ctx_id, hdr->action, hdr->sta_lut_index);
+ 	if (hdr->sta_lut_index < SC23XX_STA_IDX_MIN ||
+ 	    hdr->sta_lut_index > SC23XX_STA_IDX_MAX) {
+ 		wiphy_dbg(sdev->wiphy, "STA LUT index %d out of range\n",
+@@ -1592,14 +1594,20 @@ static void sc23xx_softap_event(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 	u8 addr[ETH_ALEN] __aligned(2);
+ 	u16 len;
+ 
+-	if (vif->mode != SC23XX_MODE_AP)
++	if (vif->mode != SC23XX_MODE_AP) {
++		pr_warn_ratelimited("sc23xx: softap wrong mode len=%u\n", skb->len);
+ 		return;
+-	/* Exact stock payload: flag, MAC, reserved, IE length, IE. */
+-	if (skb->len < 9)
++	}
++	/* Exact stock payload: flag, MAC, LE16 IE length, IE. */
++	if (skb->len < 9) {
++		pr_warn_ratelimited("sc23xx: softap short event len=%u\n", skb->len);
+ 		return;
++	}
+ 	memcpy(addr, skb->data + 1, ETH_ALEN);
+-	if (!is_valid_ether_addr(addr))
++	if (!is_valid_ether_addr(addr)) {
++		pr_warn_ratelimited("sc23xx: softap invalid peer len=%u\n", skb->len);
+ 		return;
++	}
+ 	netdev_info(vif->wdev.netdev, "softap client %pM %s len %d\n",
+ 		    addr, skb->data[0] ? "up" : "down", skb->len);
+ 	if (!skb->data[0]) {
+@@ -1608,8 +1616,10 @@ static void sc23xx_softap_event(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 		return;
+ 	}
+ 	len = get_unaligned_le16(skb->data + 7);
+-	if (len > skb->len - 9)
++	if (len > skb->len - 9) {
++		pr_warn_ratelimited("sc23xx: softap truncated IEs len=%u\n", skb->len);
+ 		return;
++	}
+ 	info.assoc_req_ies = skb->data + 9;
+ 	info.assoc_req_ies_len = len;
+ 	/* Fill minimal link info; firmware fills the rest itself. */
+@@ -1632,9 +1642,9 @@ void sc23xx_handle_event(struct work_struct *work)
+ 	}
+ 
+ 	payload_len = le16_to_cpu(hdr->len);
+-	if (evt->skb->len < payload_len) {
++	if (payload_len < sizeof(*hdr) || evt->skb->len < payload_len) {
+ 		wiphy_err(evt->sdev->wiphy,
+-			  "event %d: length %d but got only %d bytes\n",
++			  "event %d: invalid length %d in %d bytes\n",
+ 			  hdr->cmd, payload_len, evt->skb->len);
+ 		goto out_free;
+ 	}
+@@ -1656,8 +1666,14 @@ void sc23xx_handle_event(struct work_struct *work)
+ 	srcu_idx = srcu_read_lock(&evt->sdev->vif_srcu);
+ 
+ 	vif = sc23xx_get_vif(evt->sdev, hdr->common.ctx_id);
+-	if (!vif)
++	if (!vif) {
++		pr_warn_ratelimited("sc23xx: no vif for event=%#x ctx=%u len=%u\n",
++				    hdr->cmd, hdr->common.ctx_id, evt->skb->len);
+ 		goto out_unlock;
++	}
++	if (vif->mode == SC23XX_MODE_AP)
++		pr_info_ratelimited("sc23xx: AP event=%#x ctx=%u len=%u\n",
++				    hdr->cmd, hdr->common.ctx_id, evt->skb->len);
+ 
+ 	switch (hdr->cmd) {
+ 	case EVT_SOFTAP:
+-- 
+2.56.0
+

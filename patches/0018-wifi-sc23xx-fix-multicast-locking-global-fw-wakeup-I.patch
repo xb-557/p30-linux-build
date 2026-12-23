@@ -1,0 +1,461 @@
+From 24f8ebd339b101a4651c575ea1bb5815017310b8 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:26:38 +0800
+Subject: [PATCH 18/61] wifi: sc23xx: fix multicast locking, global fw wakeup,
+ IP notify, get_station and timeouts
+
+---
+ drivers/net/wireless/unisoc/cmd.c      |  76 ++++++++++++++++--
+ drivers/net/wireless/unisoc/cmd.h      |   2 +
+ drivers/net/wireless/unisoc/main.c     | 106 ++++++++++++++++++++++++-
+ drivers/net/wireless/unisoc/protocol.h |  16 ++++
+ drivers/net/wireless/unisoc/sc23xx.h   |   1 +
+ drivers/net/wireless/unisoc/vif.c      |  51 ++++++++++--
+ drivers/net/wireless/unisoc/vif.h      |   3 +
+ 7 files changed, 244 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index d1ae88edc..539d7cb83 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -116,6 +116,13 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 	hdr = (void *)skb->data;
+ 	wiphy_dbg(sdev->wiphy, "command %d\n", hdr->cmd);
+ 
++	if (hdr->cmd != CMD_POWER_SAVE) {
++		mutex_lock(&sdev->pwr_state_lock);
++		if (sdev->pwr_state == SC23XX_PWR_SUSPENDED && !sc23xx_wakeup_fw(sdev))
++			sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++		mutex_unlock(&sdev->pwr_state_lock);
++	}
++
+ 	mutex_lock(&sdev->cmd_lock);
+ 
+ 	ret = sc23xx_tx_cmd(sdev, skb);
+@@ -659,22 +666,81 @@ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif)
+ 	struct net_device *ndev = vif->wdev.netdev;
+ 	struct netdev_hw_addr *ha;
+ 	struct sk_buff *skb;
++	u8 *addrs = NULL;
++	u8 max_mc = vif->sdev->max_mc_mac_addrs;
++	u8 count = 0;
++
++	if (!max_mc)
++		return 0;
++
++	addrs = kmalloc_array(max_mc, ETH_ALEN, GFP_KERNEL);
++	if (!addrs)
++		return -ENOMEM;
++
++	netif_addr_lock_bh(ndev);
++	if (netdev_mc_count(ndev) > max_mc) {
++		netif_addr_unlock_bh(ndev);
++		kfree(addrs);
++		return -E2BIG;
++	}
++	netdev_for_each_mc_addr(ha, ndev) {
++		if (count >= max_mc)
++			break;
++		memcpy(addrs + count * ETH_ALEN, ha->addr, ETH_ALEN);
++		count++;
++	}
++	netif_addr_unlock_bh(ndev);
+ 
+ 	skb = sc23xx_cmd_alloc_skb(CMD_MULTICAST_FILTER,
+-				   2 + ETH_ALEN * ndev->mc.count,
++				   2 + ETH_ALEN * count,
+ 				   vif->idx);
+-	if (!skb)
++	if (!skb) {
++		kfree(addrs);
+ 		return -ENOMEM;
++	}
+ 
+ 	skb_put_u8(skb, 1);
+-	skb_put_u8(skb, ndev->mc.count);
++	skb_put_u8(skb, count);
++	if (count)
++		skb_put_data(skb, addrs, count * ETH_ALEN);
++	kfree(addrs);
++
++	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++}
+ 
+-	netdev_for_each_mc_addr(ha, ndev)
+-		skb_put_data(skb, ha->addr, ETH_ALEN);
++int sc23xx_cmd_notify_ip_acquired(struct sc23xx_vif *vif, const u8 *ip, size_t len)
++{
++	struct sk_buff *skb;
++
++	if (len != 4 && len != 16)
++		return -EINVAL;
+ 
++	skb = sc23xx_cmd_alloc_skb(CMD_NOTIFY_IP_ACQUIRED, len, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	skb_put_data(skb, ip, len);
+ 	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
+ }
+ 
++int sc23xx_cmd_get_station(struct sc23xx_vif *vif, struct sc23xx_rsp_get_station *rsp)
++{
++	struct sk_buff *skb, *rskb;
++	int ret;
++
++	skb = sc23xx_cmd_alloc_skb(CMD_GET_STATION, 0, vif->idx);
++	if (!skb)
++		return -ENOMEM;
++
++	ret = sc23xx_send_cmd_wait(vif->sdev, skb, &rskb, sizeof(*rsp));
++	if (ret)
++		return ret;
++
++	memcpy(rsp, rskb->data, sizeof(*rsp));
++	dev_kfree_skb(rskb);
++	return 0;
++}
++
+ int sc23xx_cmd_set_mac_addr(struct sc23xx_vif *vif, const u8 *mac_addr)
+ {
+ 	struct sc23xx_req_set_mac_addr *req;
+diff --git a/drivers/net/wireless/unisoc/cmd.h b/drivers/net/wireless/unisoc/cmd.h
+index feae5613f..827d038b1 100644
+--- a/drivers/net/wireless/unisoc/cmd.h
++++ b/drivers/net/wireless/unisoc/cmd.h
+@@ -36,6 +36,8 @@ int sc23xx_cmd_set_rekey_data(struct sc23xx_vif *vif,
+ int sc23xx_cmd_mgmt_tx(struct sc23xx_vif *vif, struct cfg80211_mgmt_tx_params *params,
+ 		       u64 *cookie);
+ int sc23xx_cmd_set_multicast(struct sc23xx_vif *vif);
++int sc23xx_cmd_notify_ip_acquired(struct sc23xx_vif *vif, const u8 *ip, size_t len);
++int sc23xx_cmd_get_station(struct sc23xx_vif *vif, struct sc23xx_rsp_get_station *rsp);
+ int sc23xx_cmd_set_mac_addr(struct sc23xx_vif *vif, const u8 *mac_addr);
+ int sc23xx_cmd_addba_rsp(struct sc23xx_dev *sdev, struct sc23xx_sta *sta,
+ 			 u8 tid);
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+index 7f3876546..8213b38ca 100644
+--- a/drivers/net/wireless/unisoc/main.c
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/firmware.h>
++#include <linux/inetdevice.h>
+ #include <linux/rtnetlink.h>
+ 
+ #include "sc23xx.h"
+@@ -139,8 +140,18 @@ static int sc23xx_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow)
+ static int sc23xx_resume(struct wiphy *wiphy)
+ {
+ 	struct sc23xx_dev *sdev = wiphy_priv(wiphy);
++	int ret;
++
++	mutex_lock(&sdev->pwr_state_lock);
++	if (sdev->pwr_state == SC23XX_PWR_SUSPENDED)
++		sc23xx_wakeup_fw(sdev);
++	sdev->pwr_state = SC23XX_PWR_HOST_IDLE;
++	mutex_unlock(&sdev->pwr_state_lock);
+ 
+-	return sc23xx_set_suspend(sdev, false);
++	ret = sc23xx_set_suspend(sdev, false);
++	if (ret)
++		wiphy_warn(wiphy, "resume command failed: %d\n", ret);
++	return 0;
+ }
+ 
+ #endif /* CONFIG_PM */
+@@ -172,6 +183,7 @@ static int sc23xx_scan(struct wiphy *wiphy, struct cfg80211_scan_request *reques
+ 		return ret;
+ 	}
+ 
++	queue_delayed_work(vif->sdev->evt_wq, &vif->scan_timeout, 15 * HZ);
+ 	return 0;
+ 
+ err_out:
+@@ -269,6 +281,8 @@ static int sc23xx_del_virtual_intf(struct wiphy *wiphy, struct wireless_dev *wde
+ 	mutex_unlock(&sdev->vif_lock);
+ 	synchronize_srcu(&sdev->vif_srcu);
+ 
++	cancel_delayed_work_sync(&vif->scan_timeout);
++	cancel_work_sync(&vif->ip_notify_work);
+ 	cancel_work_sync(&vif->mc_work);
+ 
+ 	cfg80211_unregister_wdev(wdev);
+@@ -360,7 +374,90 @@ static int sc23xx_default_mgmt_key(struct wiphy *wiphy, struct wireless_dev *wde
+ 	return 0;
+ }
+ 
++static void sc23xx_fill_rate_info(struct rate_info *ri, u8 flags, u8 mcs, __le16 legacy, u8 nss)
++{
++	ri->flags = 0;
++	if (flags & 0x04)
++		ri->bw = RATE_INFO_BW_40;
++	else if (flags & 0x08)
++		ri->bw = RATE_INFO_BW_80;
++	else if (flags & 0x30)
++		ri->bw = RATE_INFO_BW_160;
++	else
++		ri->bw = RATE_INFO_BW_20;
++	if (flags & 0x40)
++		ri->flags |= RATE_INFO_FLAGS_SHORT_GI;
++	if (flags & 0x03) {
++		ri->flags |= (flags & 0x03);
++		ri->mcs = mcs;
++		if ((flags & 0x02) && nss)
++			ri->nss = nss;
++	} else {
++		ri->legacy = le16_to_cpu(legacy);
++	}
++}
++
++static int sc23xx_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
++			      const u8 *mac, struct station_info *sinfo)
++{
++	struct net_device *ndev = wdev->netdev;
++	struct sc23xx_vif *vif;
++
++	if (!ndev)
++		return -EINVAL;
++	vif = netdev_priv(ndev);
++	struct sc23xx_rsp_get_station rsp;
++	int ret;
++
++	if (vif->state != SC23XX_STATE_CONNECTED)
++		return -ENOENT;
++
++	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
++			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS) |
++			 BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
++			 BIT_ULL(NL80211_STA_INFO_TX_BYTES);
++	sinfo->rx_packets = ndev->stats.rx_packets;
++	sinfo->tx_packets = ndev->stats.tx_packets;
++	sinfo->rx_bytes = ndev->stats.rx_bytes;
++	sinfo->tx_bytes = ndev->stats.tx_bytes;
++
++	ret = sc23xx_cmd_get_station(vif, &rsp);
++	if (!ret) {
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL) |
++				 BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
++				 BIT_ULL(NL80211_STA_INFO_TX_BITRATE) |
++				 BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
++		sinfo->signal = rsp.signal;
++		sinfo->tx_failed = le32_to_cpu(rsp.tx_failed);
++		sc23xx_fill_rate_info(&sinfo->txrate, rsp.tx_flags, rsp.tx_mcs,
++				      rsp.tx_legacy, rsp.tx_nss);
++		sc23xx_fill_rate_info(&sinfo->rxrate, rsp.rx_flags, rsp.rx_mcs,
++				      rsp.rx_legacy, rsp.rx_nss);
++	}
++	return 0;
++}
++
++static int sc23xx_inetaddr_event(struct notifier_block *nb,
++				 unsigned long event, void *ptr)
++{
++	struct sc23xx_dev *sdev = container_of(nb, struct sc23xx_dev, inetaddr_nb);
++	struct in_ifaddr *ifa = ptr;
++	struct net_device *ndev;
++	struct sc23xx_vif *vif;
++
++	if (event != NETDEV_UP || !ifa || !ifa->ifa_dev || !ifa->ifa_dev->dev)
++		return NOTIFY_DONE;
++	ndev = ifa->ifa_dev->dev;
++	if (!ndev->ieee80211_ptr || ndev->ieee80211_ptr->wiphy != sdev->wiphy)
++		return NOTIFY_DONE;
++	vif = netdev_priv(ndev);
++	WRITE_ONCE(vif->ipv4_addr, ifa->ifa_local);
++	queue_work(sdev->evt_wq, &vif->ip_notify_work);
++	return NOTIFY_DONE;
++}
++
+ static const struct cfg80211_ops sc23xx_ops = {
++	.get_station = sc23xx_get_station,
+ 	.set_default_mgmt_key = sc23xx_default_mgmt_key,
+ 	.start_ap = sc23xx_start_ap,
+ 	.stop_ap = sc23xx_stop_ap,
+@@ -639,6 +736,9 @@ int sc23xx_register_device(struct sc23xx_dev *sdev)
+ 		return PTR_ERR(vif);
+ 	}
+ 
++	sdev->inetaddr_nb.notifier_call = sc23xx_inetaddr_event;
++	register_inetaddr_notifier(&sdev->inetaddr_nb);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(sc23xx_register_device);
+@@ -649,6 +749,8 @@ void sc23xx_unregister_device(struct sc23xx_dev *sdev)
+ 	struct sc23xx_sta *sta;
+ 	int i, tid;
+ 
++	unregister_inetaddr_notifier(&sdev->inetaddr_nb);
++
+ 	rtnl_lock();
+ 	wiphy_lock(sdev->wiphy);
+ 	for (i = 0; i < SC23XX_VIF_NUM; i++) {
+@@ -658,6 +760,8 @@ void sc23xx_unregister_device(struct sc23xx_dev *sdev)
+ 		mutex_unlock(&sdev->vif_lock);
+ 		if (vif) {
+ 			synchronize_srcu(&sdev->vif_srcu);
++			cancel_delayed_work_sync(&vif->scan_timeout);
++			cancel_work_sync(&vif->ip_notify_work);
+ 			cancel_work_sync(&vif->mc_work);
+ 			cfg80211_unregister_wdev(&vif->wdev);
+ 		}
+diff --git a/drivers/net/wireless/unisoc/protocol.h b/drivers/net/wireless/unisoc/protocol.h
+index a07f6d48d..3ab3c02ba 100644
+--- a/drivers/net/wireless/unisoc/protocol.h
++++ b/drivers/net/wireless/unisoc/protocol.h
+@@ -154,6 +154,7 @@ enum {
+ 	CMD_KEY = 0x0e,
+ 	CMD_START_AP = 0x11,
+ 	CMD_DEL_STA = 0x12,
++	CMD_GET_STATION = 0x10,
+ 	CMD_TX_MGMT = 0x15,
+ 	CMD_SET_IE = 0x19,
+ 	CMD_NOTIFY_IP_ACQUIRED = 0x1a,
+@@ -348,6 +349,21 @@ enum {
+ 	SC23XX_DELTXBA,
+ };
+ 
++struct sc23xx_rsp_get_station {
++	u8 tx_flags;
++	u8 tx_mcs;
++	__le16 tx_legacy;
++	u8 tx_nss;
++	s8 signal;
++	s8 noise;
++	u8 reserved;
++	__le32 tx_failed;
++	u8 rx_flags;
++	u8 rx_mcs;
++	__le16 rx_legacy;
++	u8 rx_nss;
++} __packed;
++
+ struct sc23xx_req_ba {
+ 	u8 type;
+ 	u8 tid;
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+index 69d850016..a5279c179 100644
+--- a/drivers/net/wireless/unisoc/sc23xx.h
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -106,6 +106,7 @@ struct sc23xx_dev {
+ 	struct sk_buff_head rsp_q;
+ 	wait_queue_head_t rsp_wait;
+ 	struct workqueue_struct *evt_wq;
++	struct notifier_block inetaddr_nb;
+ 
+ 	spinlock_t tx_buf_lock;
+ 	struct list_head tx_buf_cache;
+diff --git a/drivers/net/wireless/unisoc/vif.c b/drivers/net/wireless/unisoc/vif.c
+index f85072652..c8adaf9de 100644
+--- a/drivers/net/wireless/unisoc/vif.c
++++ b/drivers/net/wireless/unisoc/vif.c
+@@ -119,11 +119,6 @@ static void sc23xx_multicast_work(struct work_struct *work)
+ 	    !test_bit(SC23XX_FLAG_OPENED, &vif->flags))
+ 		return;
+ 
+-	if (ndev->mc.count > vif->sdev->max_mc_mac_addrs) {
+-		netdev_err(ndev, "too many multicast addresses set\n");
+-		return;
+-	}
+-
+ 	ret = sc23xx_cmd_set_multicast(vif);
+ 	if (ret)
+ 		netdev_info_once(ndev,
+@@ -172,12 +167,54 @@ static netdev_tx_t sc23xx_start_xmit(struct sk_buff *skb, struct net_device *nde
+ 	return NETDEV_TX_OK;
+ }
+ 
++static void sc23xx_scan_timeout_work(struct work_struct *work)
++{
++	struct sc23xx_vif *vif = container_of(work, struct sc23xx_vif, scan_timeout.work);
++
++	if (!vif->scan_req)
++		return;
++	netdev_warn(vif->wdev.netdev, "scan timed out, aborting\n");
++	sc23xx_cmd_abort_scan(vif);
++	sc23xx_notify_scan_done(vif, true);
++}
++
++static void sc23xx_ip_notify_work(struct work_struct *work)
++{
++	struct sc23xx_vif *vif = container_of(work, struct sc23xx_vif, ip_notify_work);
++	__be32 addr = READ_ONCE(vif->ipv4_addr);
++
++	if (!addr || !test_bit(SC23XX_FLAG_OPENED, &vif->flags) ||
++	    vif->state != SC23XX_STATE_CONNECTED)
++		return;
++
++	sc23xx_cmd_notify_ip_acquired(vif, (const u8 *)&addr, sizeof(addr));
++}
++
++static void sc23xx_tx_timeout(struct net_device *ndev, unsigned int txqueue)
++{
++	struct sc23xx_vif *vif = netdev_priv(ndev);
++	struct sc23xx_dev *sdev = vif->sdev;
++	unsigned long flags;
++
++	netdev_warn(ndev, "TX timeout (q=%u tx_bufs=%u blocked=%d rx_bufs=%d pwr=%d)\n",
++		    txqueue, sdev->tx_buf_count, sdev->tx_blocked,
++		    atomic_read(&sdev->rx_buf_count), sdev->pwr_state);
++	spin_lock_irqsave(&sdev->tx_buf_lock, flags);
++	if (sdev->tx_blocked && sdev->tx_buf_count < 160) {
++		sdev->tx_blocked = false;
++		netif_wake_queue(ndev);
++	}
++	spin_unlock_irqrestore(&sdev->tx_buf_lock, flags);
++	wake_up(&sdev->tx_wait);
++}
++
+ static const struct net_device_ops sc23xx_netdev_ops = {
+ 	.ndo_open = sc23xx_open,
+ 	.ndo_stop = sc23xx_close,
+ 	.ndo_start_xmit = sc23xx_start_xmit,
+ 	.ndo_set_mac_address = sc23xx_set_mac_addr,
+ 	.ndo_set_rx_mode = sc23xx_set_multicast,
++	.ndo_tx_timeout = sc23xx_tx_timeout,
+ };
+ 
+ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
+@@ -198,6 +235,8 @@ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
+ 	vif->sdev = sdev;
+ 
+ 	INIT_WORK(&vif->mc_work, sc23xx_multicast_work);
++	INIT_DELAYED_WORK(&vif->scan_timeout, sc23xx_scan_timeout_work);
++	INIT_WORK(&vif->ip_notify_work, sc23xx_ip_notify_work);
+ 
+ 	ret = sc23xx_iftype_to_mode(iftype, &vif->mode, &vif->idx);
+ 	if (ret)
+@@ -239,6 +278,7 @@ struct sc23xx_vif *sc23xx_vif_new(struct sc23xx_dev *sdev, const char *name,
+ 	ndev->needs_free_netdev = true;
+ 	ndev->ieee80211_ptr = wdev;
+ 	ndev->netdev_ops = &sc23xx_netdev_ops;
++	ndev->watchdog_timeo = 10 * HZ;
+ 	ndev->needed_headroom = sizeof(struct sc23xx_tx_data_hdr) + ETH_HLEN;
+ 	if (sdev->use_dma)
+ 		ndev->needed_headroom += sizeof(struct sc23xx_addr);
+@@ -305,6 +345,7 @@ void sc23xx_notify_scan_done(struct sc23xx_vif *vif, bool aborted)
+ {
+ 	struct cfg80211_scan_info scan_info = { .aborted = aborted };
+ 
++	cancel_delayed_work(&vif->scan_timeout);
+ 	mutex_lock(&vif->scan_lock);
+ 	if (vif->scan_req) {
+ 		cfg80211_scan_done(vif->scan_req, &scan_info);
+diff --git a/drivers/net/wireless/unisoc/vif.h b/drivers/net/wireless/unisoc/vif.h
+index 12c0ffd36..aba59933a 100644
+--- a/drivers/net/wireless/unisoc/vif.h
++++ b/drivers/net/wireless/unisoc/vif.h
+@@ -46,6 +46,9 @@ struct sc23xx_vif {
+ 	struct mutex scan_lock;
+ 
+ 	struct work_struct mc_work;
++	struct delayed_work scan_timeout;
++	struct work_struct ip_notify_work;
++	__be32 ipv4_addr;
+ 	u8 ap_igtk;
+ 
+ 	enum sc23xx_connect_state state;
+-- 
+2.56.0
+

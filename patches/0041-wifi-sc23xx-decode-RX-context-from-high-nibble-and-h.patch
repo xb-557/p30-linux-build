@@ -1,0 +1,90 @@
+From 7b19ed5da24496b060a5a0e300901ba0ed51d948 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 15:56:22 +0800
+Subject: [PATCH 41/61] wifi: sc23xx: decode RX context from high nibble and
+ handle short AP leave events
+
+---
+ drivers/net/wireless/unisoc/cmd.c      | 14 ++++++++------
+ drivers/net/wireless/unisoc/protocol.h |  4 +++-
+ drivers/net/wireless/unisoc/txrx.c     |  8 +++++---
+ 3 files changed, 16 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 518543eaa..14db13650 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -1617,14 +1617,16 @@ int sc23xx_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 
+ 	if (vif->mode != SC23XX_MODE_AP)
+ 		return -EOPNOTSUPP;
++	/* Like sprd_cfg80211_del_station, ignore the initial NULL peer
++	 * flush. Never synthesize a broadcast deauth for it.
++	 */
++	if (!params->mac)
++		return 0;
+ 	skb = sc23xx_cmd_alloc_skb(CMD_DEL_STA, ETH_ALEN + 2, vif->idx);
+ 	if (!skb)
+ 		return -ENOMEM;
+ 	mac = skb_put(skb, ETH_ALEN);
+-	if (params->mac)
+-		ether_addr_copy(mac, params->mac);
+-	else
+-		eth_broadcast_addr(mac);
++	ether_addr_copy(mac, params->mac);
+ 	put_unaligned_le16(params->reason_code, skb_put(skb, 2));
+ 	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
+ }
+@@ -1639,8 +1641,8 @@ static void sc23xx_softap_event(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 		pr_warn_ratelimited("sc23xx: softap wrong mode len=%u\n", skb->len);
+ 		return;
+ 	}
+-	/* Exact stock payload: flag, MAC, LE16 IE length, IE. */
+-	if (skb->len < 9) {
++	/* Disconnect ends after the MAC. Only join carries LE16 length + IEs. */
++	if (skb->len < 7 || (skb->data[0] && skb->len < 9)) {
+ 		pr_warn_ratelimited("sc23xx: softap short event len=%u\n", skb->len);
+ 		return;
+ 	}
+diff --git a/drivers/net/wireless/unisoc/protocol.h b/drivers/net/wireless/unisoc/protocol.h
+index 1e4f5d19b..d51e6bdac 100644
+--- a/drivers/net/wireless/unisoc/protocol.h
++++ b/drivers/net/wireless/unisoc/protocol.h
+@@ -42,8 +42,10 @@ struct sc23xx_hdr {
+ #define SC23XX_RX_TID		GENMASK(3, 0)
+ #define SC23XX_RX_SEQ_NUM	GENMASK(15, 4)
+ 
++/* RX MSDUs encode ctx in bits 7:4, unlike TX and command headers. */
++#define SC23XX_RX_CTX_ID GENMASK(7, 4)
+ struct sc23xx_rx_data_hdr {
+-	struct sc23xx_hdr common;
++	u8 type_ctx;
+ 	u8 offset;
+ 	__le16 pkt_len;
+ 	__le32 buf_addr_l;
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index 939828d11..14ba8bd69 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -62,13 +62,15 @@ void sc23xx_rx_now(struct sc23xx_dev *sdev, struct sk_buff *skb)
+ 
+ 	srcu_idx = srcu_read_lock(&sdev->vif_srcu);
+ 
+-	vif = sc23xx_get_vif(sdev, hdr->common.ctx_id);
+-	if (!vif)
++	vif = sc23xx_get_vif(sdev, u8_get_bits(hdr->type_ctx, SC23XX_RX_CTX_ID));
++	if (!vif) {
++		dev_kfree_skb_any(skb);
+ 		goto out_unlock;
++	}
+ 	ndev = vif->wdev.netdev;
+ 
+ 	len = le16_to_cpu(hdr->pkt_len);
+-	if (hdr->offset < sizeof(*hdr) || skb->len < (hdr->offset + len)) {
++	if (len < ETH_HLEN || hdr->offset < sizeof(*hdr) || skb->len < (hdr->offset + len)) {
+ 		netdev_err(ndev, "data packet offset/length invalid\n");
+ 		dev_kfree_skb_any(skb);
+ 		goto out_unlock;
+-- 
+2.56.0
+

@@ -1,0 +1,27 @@
+From b461d1c9e9be1eb70795854ecc51f1833777fb92 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 21:28:49 +0800
+Subject: [PATCH 53/61] arm64: configs: p30: omit e1000e to fit boot image with
+ Landlock
+
+---
+ arch/arm64/configs/p30.config | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/configs/p30.config b/arch/arm64/configs/p30.config
+index 461d140ed..35c3cf329 100644
+--- a/arch/arm64/configs/p30.config
++++ b/arch/arm64/configs/p30.config
+@@ -138,6 +138,9 @@ CONFIG_IP_NF_IPTABLES=y
+ CONFIG_IP_NF_NAT=y
+ CONFIG_IP_NF_TARGET_MASQUERADE=y
+ 
++# Omit the unused Intel PCIe NIC to fit the stock boot template.
++# CONFIG_E1000E is not set
++
+ # Fit the built-in rescue initramfs in the stock boot template.
+ CONFIG_RD_XZ=y
+ # CONFIG_INITRAMFS_COMPRESSION_GZIP is not set
+-- 
+2.56.0
+

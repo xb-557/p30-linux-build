@@ -1,0 +1,133 @@
+From 2ae3a374e1336916c2dc4a80a027dd351fbb629a Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 21:10:03 +0800
+Subject: [PATCH 10/61] p30: 0009-audio-ums9230-jack-detect
+
+---
+ sound/soc/sprd/ums9230-card.c | 102 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+diff --git a/sound/soc/sprd/ums9230-card.c b/sound/soc/sprd/ums9230-card.c
+index 51fe6d692..539c68576 100644
+--- a/sound/soc/sprd/ums9230-card.c
++++ b/sound/soc/sprd/ums9230-card.c
+@@ -4,6 +4,10 @@
+  */
+ 
+ #include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++#include <sound/jack.h>
+ #include <sound/soc.h>
+ 
+ #include "sprd-card-common.h"
+@@ -127,7 +131,105 @@ static struct snd_soc_dai_link ums9230_card_dai_links[] = {
+ 	},
+ };
+ 
++/* The P30 machine driver has one static card. */
++static struct snd_soc_jack p30_jack;
++static struct snd_soc_jack_pin p30_pin = {
++	.pin = "Headphones",
++	.mask = SND_JACK_HEADPHONE,
++};
++static struct regmap *p30_map;
++static int p30_last, p30_reported;
++static const struct { unsigned int reg, mask; } p30_detect[] = {
++	/* SC2730 headset_eic_init, analog setup and input sampling only */
++	{ 0x10d0, 0x8000 }, { 0x10d8, 0x0010 }, { 0x10d8, 0x0200 },
++	{ 0x10d0, 0x0080 }, { 0x10d8, 0x8000 }, { 0x1008, 0x1000 },
++	{ 0x1204, 0xfc00 },
++};
++
++static unsigned int p30_saved[ARRAY_SIZE(p30_detect)];
++static void p30_poll(struct work_struct *work);
++static DECLARE_DELAYED_WORK(p30_work, p30_poll);
++
++static void p30_poll(struct work_struct *work)
++{
++	unsigned int status;
++	int present;
++
++	if (regmap_read(p30_map, 0x1184, &status)) {
++		p30_last = -1;
++	} else {
++		/* ANA_STS0 measured 0xb800 inserted, 0x2000 removed.
++		 * Test bit 12 independently of microphone identification.
++		 */
++		present = !!(status & BIT(12));
++		if (present == p30_last && present != p30_reported) {
++			p30_reported = present;
++			snd_soc_jack_report(&p30_jack,
++				present ? SND_JACK_HEADPHONE : 0, SND_JACK_HEADPHONE);
++			pr_info("P30 headphone %s (ANA_STS0=%#x)\n",
++				present ? "inserted" : "removed", status);
++		}
++		p30_last = present;
++	}
++	schedule_delayed_work(&p30_work, msecs_to_jiffies(200));
++}
++
++static void p30_restore(int n)
++{
++	while (n--) {
++		regmap_update_bits(p30_map, p30_detect[n].reg,
++				   p30_detect[n].mask, p30_saved[n]);
++	}
++	p30_map = NULL;
++}
++
++static int p30_card_remove(struct snd_soc_card *card)
++{
++	cancel_delayed_work_sync(&p30_work);
++	if (p30_map)
++		p30_restore(ARRAY_SIZE(p30_detect));
++	return 0;
++}
++
++static int p30_card_late_probe(struct snd_soc_card *card)
++{
++	struct snd_soc_component *c;
++	int i, ret;
++
++	for_each_card_components(card, c) {
++		if (of_device_is_compatible(c->dev->of_node, "sprd,sc2730-audio-codec")) {
++			p30_map = c->regmap;
++			break;
++		}
++	}
++	if (!p30_map) {
++		dev_warn(card->dev, "SC2730 jack regmap missing\n");
++		return 0;
++	}
++	for (i = 0; i < ARRAY_SIZE(p30_detect); i++) {
++		ret = regmap_read(p30_map, p30_detect[i].reg, &p30_saved[i]);
++		if (ret)
++			goto fail;
++		ret = regmap_set_bits(p30_map, p30_detect[i].reg, p30_detect[i].mask);
++		if (ret)
++			goto fail;
++	}
++	ret = snd_soc_card_jack_new_pins(card, "Headphones", SND_JACK_HEADPHONE,
++					 &p30_jack, &p30_pin, 1);
++	if (ret)
++		goto fail;
++	p30_last = p30_reported = -1;
++	schedule_delayed_work(&p30_work, 0);
++	return 0;
++fail:
++	p30_restore(i);
++	dev_warn(card->dev, "SC2730 jack unavailable: %d\n", ret);
++	return 0;
++}
++
+ static struct snd_soc_card ums9230_card = {
++	.remove = p30_card_remove,
++	.late_probe = p30_card_late_probe,
+ 	.dai_link = ums9230_card_dai_links,
+ 	.num_links = ARRAY_SIZE(ums9230_card_dai_links),
+ 	.owner = THIS_MODULE,
+-- 
+2.56.0
+

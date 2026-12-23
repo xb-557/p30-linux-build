@@ -1,0 +1,26 @@
+From cee6fa45fb5c00353a444c9c9f5d34315827d7d2 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 22:48:49 +0800
+Subject: [PATCH 20/61] clk: sprd: ums9230: keep gpll-gate enabled for
+ glitch-free GPU 850 MHz scaling
+
+---
+ drivers/clk/sprd/ums9230-clk.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/clk/sprd/ums9230-clk.c b/drivers/clk/sprd/ums9230-clk.c
+index e9a820fc2..93a12231f 100644
+--- a/drivers/clk/sprd/ums9230-clk.c
++++ b/drivers/clk/sprd/ums9230-clk.c
+@@ -54,7 +54,7 @@ static SPRD_PLL_SC_GATE_CLK_FW_NAME(lpll_gate, "lpll-gate", "ext-26m", 0xa44,
+ static SPRD_PLL_SC_GATE_CLK_FW_NAME(twpll_gate, "twpll-gate", "ext-26m", 0xa40,
+ 				    0x1000, BIT(2), CLK_IGNORE_UNUSED, 0, 240);
+ static SPRD_PLL_SC_GATE_CLK_FW_NAME(gpll_gate, "gpll-gate", "ext-26m", 0xa20,
+-				    0x1000, BIT(2), CLK_IGNORE_UNUSED, 0, 240);
++				    0x1000, BIT(2), CLK_IS_CRITICAL, 0, 240);
+ static SPRD_PLL_SC_GATE_CLK_FW_NAME(rpll_gate, "rpll-gate", "ext-26m", 0xa0c,
+ 				    0x1000, BIT(2), CLK_IGNORE_UNUSED, 0, 240);
+ static SPRD_PLL_SC_GATE_CLK_FW_NAME(mpll0_gate, "mpll0-gate", "ext-26m", 0x9f4,
+-- 
+2.56.0
+

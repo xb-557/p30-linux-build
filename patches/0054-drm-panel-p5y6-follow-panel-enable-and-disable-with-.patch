@@ -1,0 +1,50 @@
+From 8ac99af6cf0a5c93d44c3a0fbe2c93912004af32 Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 22:12:04 +0800
+Subject: [PATCH 54/61] drm/panel: p5y6: follow panel enable and disable with
+ PWM backlight
+
+---
+ arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts | 1 +
+ drivers/gpu/drm/panel/panel-p5y6.c               | 6 +++++-
+ 2 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+index 72439477e..b0077512c 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+@@ -268,6 +268,7 @@ &dsi {
+ 
+ 	panel@0 {
+ 		compatible = "teclast,p5y6-er88577-handoff";
++		backlight = <&backlight>;
+ 		reg = <0>;
+ 		power-supply = <&vddkpled>;
+ 		vddldo1-supply = <&vddldo1>;
+diff --git a/drivers/gpu/drm/panel/panel-p5y6.c b/drivers/gpu/drm/panel/panel-p5y6.c
+index 1a5060e3c..a51debfaa 100644
+--- a/drivers/gpu/drm/panel/panel-p5y6.c
++++ b/drivers/gpu/drm/panel/panel-p5y6.c
+@@ -252,6 +252,11 @@ static int p30_probe(struct mipi_dsi_device *dsi)
+ 	ctx->dsi = dsi;
+ 	ctx->handoff_active = true;
+ 
++	drm_panel_init(&ctx->panel, dev, &p30_funcs, DRM_MODE_CONNECTOR_DSI);
++	ret = drm_panel_of_backlight(&ctx->panel);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get panel backlight\n");
++
+ 	ctx->power = devm_regulator_get_optional(dev, "power");
+ 	if (IS_ERR(ctx->power)) {
+ 		if (PTR_ERR(ctx->power) == -EPROBE_DEFER)
+@@ -296,7 +301,6 @@ static int p30_probe(struct mipi_dsi_device *dsi)
+ 	dsi->hs_rate = 552000000;
+ 	dsi->lp_rate = 20000000;
+ 
+-	drm_panel_init(&ctx->panel, dev, &p30_funcs, DRM_MODE_CONNECTOR_DSI);
+ 	ctx->panel.prepare_prev_first = true;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 	drm_panel_add(&ctx->panel);
+-- 
+2.56.0
+

@@ -1,0 +1,44 @@
+From b4ba3eaabdd9b94df49340f18f4992e376e980ad Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Sun, 20 Dec 2026 22:48:50 +0800
+Subject: [PATCH 22/61] arm64: dts: sprd: p30: enable eMMC HS200/HS400 and GPU
+ 850 MHz OPP
+
+---
+ arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+index 015dce1e0..1e1ab41f0 100644
+--- a/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
++++ b/arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts
+@@ -302,6 +302,7 @@ gpu_opp_table: opp-table {
+ 		opp-512000000 { opp-hz = /bits/ 64 <512000000>; };
+ 		opp-614400000 { opp-hz = /bits/ 64 <614400000>; };
+ 		opp-768000000 { opp-hz = /bits/ 64 <768000000>; };
++		opp-850000000 { opp-hz = /bits/ 64 <850000000>; };
+ 	};
+ };
+ 
+@@ -338,10 +339,17 @@ &usb {
+ &sdio3 {
+ 	vmmc-supply = <&reg_emmc>;
+ 	bus-width = <8>;
+-	max-frequency = <25000000>;
++	max-frequency = <200000000>;
+ 	non-removable;
++	cap-mmc-hw-reset;
++	mmc-hs400-1_8v;
++	mmc-hs200-1_8v;
++	mmc-ddr-1_8v;
+ 	no-sd;
+ 	no-sdio;
++	sprd,phy-delay-mmc-hs400 = <0x3f 0xb5 0x3d 0x3d>;
++	sprd,phy-delay-mmc-hs200 = <0x7f 0xb5 0xb5 0xb5>;
++	sprd,phy-delay-mmc-ddr52 = <0x3e 0x29 0x20 0x20>;
+ 	sprd,phy-delay-mmc-highspeed = <0x60 0x2e 0x2c 0x2c>;
+ 	status = "okay";
+ };
+-- 
+2.56.0
+

@@ -1,0 +1,35 @@
+From af75cda490cd028cb0ec31959be152afc70dedda Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 21 Dec 2026 12:06:19 +0800
+Subject: [PATCH 27/61] power: supply: sc27xx: report P30 charger CV from the
+ supplier
+
+---
+ drivers/power/supply/sc27xx_fuel_gauge.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index 45fb2ec30..6b2e3d20f 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -671,6 +671,17 @@ static int sc27xx_fgu_get_property(struct power_supply *psy,
+ 		break;
+ 
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		/* On P30 charge-vol samples VBUS, not the CV setpoint.
++		 * Report the BQ25601 setting through the DT supplier link.
++		 */
++		if (of_machine_is_compatible("teclast,p30")) {
++			ret = power_supply_get_property_from_supplier(data->battery,
++					POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE, val);
++			if (ret)
++				goto error;
++			break;
++		}
++
+ 		ret = sc27xx_fgu_get_charge_vol(data, &value);
+ 		if (ret)
+ 			goto error;
+-- 
+2.56.0
+
