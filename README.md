@@ -2,7 +2,7 @@
 
 Mainline Linux kernel port for the **Teclast P30 (P5Y6 / Unisoc UMS9230 / T606)** tablet, based on the `ums9230-mainline` Linux `7.1.0-rc1` tree.
 
-This repository is the standalone, reviewable form of the kernel changes (61 patches). The assembled full source tree is published separately as the `linux-full` repository (sibling `teclast-p30-mainline/linux`), which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
+This repository is the standalone, reviewable form of the kernel changes (61 patches). The assembled full source tree is published separately as the `p30-linux-full` repository (same org, repo `linux`), which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
 
 ## Contents
 
@@ -22,7 +22,7 @@ cd linux-p30
 git checkout -b p30/v7.1 <base commit/tag matching 7.1.0-rc1>
 
 # Apply the series
-while read -r p; do git am "../../linux/patches/$p"; done < "../../linux/patches/series"
+while read -r p; do git am "../../linux-build/patches/$p"; done < "../../linux-build/patches/series"
 ```
 
 The exported patches in `patches/` were generated from the verified build tree; if your base has small differences, use `git am -3` or rebase the individual patches.
