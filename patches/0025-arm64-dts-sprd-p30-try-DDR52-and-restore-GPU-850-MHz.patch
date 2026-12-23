@@ -1,5 +1,5 @@
 From b4f86769474fbfc8a7354d73938e14234f3e1202 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 11:44:09 +0800
 Subject: [PATCH 25/61] arm64: dts: sprd: p30: try DDR52 and restore GPU 850
  MHz

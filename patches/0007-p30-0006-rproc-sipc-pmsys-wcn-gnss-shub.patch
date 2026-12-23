@@ -1,5 +1,5 @@
 From d9eedfcdadab315774cfddc73be5d9f580ce8f16 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:10:01 +0800
 Subject: [PATCH 07/61] p30: 0006-rproc-sipc-pmsys-wcn-gnss-shub
 

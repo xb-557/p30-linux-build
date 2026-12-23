@@ -1,5 +1,5 @@
 From 13aec4f77d96daf37db61a15c2f7c02b81588bf5 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 18:01:37 +0800
 Subject: [PATCH 48/61] mmc: sdhci-sprd: use barriered MMIO writew to flush
  ADMA2 descriptors and fix r11 tuning period

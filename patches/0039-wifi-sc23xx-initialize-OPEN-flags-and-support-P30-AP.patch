@@ -1,5 +1,5 @@
 From 6a65f9a302092be6733cb5cc0e73a0b4eae04af7 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 15:45:08 +0800
 Subject: [PATCH 39/61] wifi: sc23xx: initialize OPEN flags and support P30 AP
  client limit trials

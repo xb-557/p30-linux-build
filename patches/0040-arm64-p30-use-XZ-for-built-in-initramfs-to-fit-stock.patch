@@ -1,5 +1,5 @@
 From b26ece8a47353a68ddc66252c3908752d039bd56 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 15:47:00 +0800
 Subject: [PATCH 40/61] arm64: p30: use XZ for built-in initramfs to fit stock
  boot template

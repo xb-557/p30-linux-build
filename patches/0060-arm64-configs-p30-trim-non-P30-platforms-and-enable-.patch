@@ -1,5 +1,5 @@
 From 9d03b828b5407bcad7aceb1820de7f846e4c6443 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Tue, 22 Dec 2026 21:30:25 +0800
 Subject: [PATCH 60/61] arm64: configs: p30: trim non-P30 platforms and enable
  sched_ext/BTF + Droidloom binder/container stack

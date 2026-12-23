@@ -1,5 +1,5 @@
 From cb065643a668c981418edab49539b7c9f0ced2e9 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 17:19:37 +0800
 Subject: [PATCH 44/61] usb: musb: sprd: support role-switch-default-mode and
  optional vbus regulator

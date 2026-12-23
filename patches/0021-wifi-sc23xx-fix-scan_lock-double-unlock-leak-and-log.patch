@@ -1,5 +1,5 @@
 From 8f8c296022fed1ca637ffeb9443855bbb6b4440a Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 22:48:49 +0800
 Subject: [PATCH 21/61] wifi: sc23xx: fix scan_lock double-unlock/leak and log
  failed CMD_SCAN args

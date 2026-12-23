@@ -1,5 +1,5 @@
 From 606220993b106c9cff7b5d8fe08f483e961a4563 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:10:02 +0800
 Subject: [PATCH 08/61] p30: 0007-wifi-sc23xx-fixes-and-ap
 

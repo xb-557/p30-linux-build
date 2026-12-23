@@ -1,5 +1,5 @@
 From 6b80199ba6037fa5299006b0584a89ca3996a366 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 14:28:16 +0800
 Subject: [PATCH 33/61] mfd: sprd-sc27xx: pause P30 PMIC watchdog during system
  suspend

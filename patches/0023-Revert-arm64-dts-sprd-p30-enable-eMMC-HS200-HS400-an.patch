@@ -1,5 +1,5 @@
 From ece7d471a2841ccf9e85b9baf5d08cfd049a17e5 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 00:02:23 +0800
 Subject: [PATCH 23/61] Revert "arm64: dts: sprd: p30: enable eMMC HS200/HS400
  and GPU 850 MHz OPP"

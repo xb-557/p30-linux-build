@@ -1,5 +1,5 @@
 From ab17cc2d7bd31119c8ed20ce4516e6330355985c Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:25:43 +0800
 Subject: [PATCH 17/61] drm/panfrost: rollback shared CPU1 voltage floor when
  GPU scaling fails

@@ -1,5 +1,5 @@
 From af13c766c25e215edc5370164bde2742f6859807 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 17:33:47 +0800
 Subject: [PATCH 47/61] arm64: dts: sprd: p30: return eMMC to safe DDR52 after
  HS200 silent block shift

@@ -1,5 +1,5 @@
 From d2a3018882b80030e6cbc58094458ebff4c7a3df Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:25:43 +0800
 Subject: [PATCH 15/61] arm64: setup: include generated p30_board_dtb.h from
  dtc output

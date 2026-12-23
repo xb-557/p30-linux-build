@@ -1,5 +1,5 @@
 From 0bbdbc26a5de659d4095e86b6be3b79ceba9b4df Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 17:21:13 +0800
 Subject: [PATCH 46/61] arm64: dts: sprd: p30: enable HS200, OTG role-switch,
  BT fallback order and built-in F2FS

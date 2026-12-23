@@ -1,5 +1,5 @@
 From 6a2f09b001866f6c2a9dceee93ecf50744663513 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:10:01 +0800
 Subject: [PATCH 06/61] p30: 0005-pmic-regulator-power-usb
 

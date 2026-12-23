@@ -1,5 +1,5 @@
 From fbdd21365de92a1ee6dd392a820623c42ee29810 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 21:13:02 +0800
 Subject: [PATCH 52/61] arm64: configs: p30: enable CONFIG_SECURITY_LANDLOCK
  and CONFIG_PSI for Arch/systemd

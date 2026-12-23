@@ -1,5 +1,5 @@
 From 6755d110e76531ee65546ff62314aa4357cf9d42 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Mon, 21 Dec 2026 14:28:16 +0800
 Subject: [PATCH 36/61] drm/sprd: suspend and resume display pipeline during
  system sleep

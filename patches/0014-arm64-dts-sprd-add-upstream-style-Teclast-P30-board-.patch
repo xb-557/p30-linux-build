@@ -1,5 +1,5 @@
 From 8e85870533c0299130033b8099b96dc9004264e1 Mon Sep 17 00:00:00 2001
-From: P30 Mainline Port <p30@localhost>
+From: DeepSeek <noreply@deepseek.com>
 Date: Sun, 20 Dec 2026 21:21:56 +0800
 Subject: [PATCH 14/61] arm64: dts: sprd: add upstream-style Teclast P30 board
  DTS and p30.config
