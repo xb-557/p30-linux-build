@@ -59,3 +59,5 @@
 0059-arm64-configs-p30-build-CONFIG_FUSE_FS-into-kernel-a.patch
 0060-arm64-configs-p30-trim-non-P30-platforms-and-enable-.patch
 0061-trusty-virtio-select-ARCH_HAS_DMA_OPS-for-custom-dma.patch
+0062-power-supply-sc27xx-hand-off-P30-battery-SOC-across-dual-boots.patch
+0063-power-supply-sc27xx-use-live-OCV-on-P30-warm-boots.patch

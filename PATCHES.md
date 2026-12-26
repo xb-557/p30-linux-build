@@ -65,3 +65,5 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0059-arm64-configs-p30-build-CONFIG_FUSE_FS-into-kernel-a.patch` | arm64: configs: p30: build CONFIG_FUSE_FS into kernel |
 | `0060-arm64-configs-p30-trim-non-P30-platforms-and-enable-.patch` | arm64: configs: p30: trim non-P30 platforms and enable |
 | `0061-trusty-virtio-select-ARCH_HAS_DMA_OPS-for-custom-dma.patch` | trusty: virtio: select ARCH_HAS_DMA_OPS for custom |
+| `0062-power-supply-sc27xx-hand-off-P30-battery-SOC-across-dual-boots.patch` | Hand off battery SOC across dual boots |
+| `0063-power-supply-sc27xx-use-live-OCV-on-P30-warm-boots.patch` | Use live OCV on P30 warm boots |

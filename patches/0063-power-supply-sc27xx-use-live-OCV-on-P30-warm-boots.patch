@@ -1,0 +1,47 @@
+From ff2eb4add6d01acd96ba46e237d0edcd4f7573cf Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 25 Dec 2026 20:48:40 +0800
+Subject: [PATCH] power: supply: sc27xx: use live OCV on P30 warm boots
+
+The power-on latch stayed at 3583 mV across a warm reboot at 4295 mV, clamping a near-full battery to nine percent. Use the compensated ADC sample on warm boot when valid.
+---
+ drivers/power/supply/sc27xx_fuel_gauge.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/power/supply/sc27xx_fuel_gauge.c b/drivers/power/supply/sc27xx_fuel_gauge.c
+index aa378e8ff..0bd8ea40a 100644
+--- a/drivers/power/supply/sc27xx_fuel_gauge.c
++++ b/drivers/power/supply/sc27xx_fuel_gauge.c
+@@ -138,6 +138,7 @@ static void sc27xx_fgu_capacity_calibration(struct sc27xx_fgu_data *data,
+ 					    int cap, bool int_mode);
+ static void sc27xx_fgu_adjust_cap(struct sc27xx_fgu_data *data, int cap);
+ static int sc27xx_fgu_get_temp(struct sc27xx_fgu_data *data, int *temp);
++static int sc27xx_fgu_get_vbat_ocv(struct sc27xx_fgu_data *data, int *val);
+ 
+ static const char * const sc27xx_charger_supply_name[] = {
+ 	"sc2731_charger",
+@@ -344,6 +345,21 @@ static int sc27xx_fgu_get_boot_capacity(struct sc27xx_fgu_data *data, int *cap)
+ 
+ 	volt = sc27xx_fgu_adc_to_voltage(data, volt);
+ 	ocv = volt * 1000 - oci * data->internal_resist;
++	/*
++	 * P30 keeps the first power-on sample across warm resets. It can
++	 * predate an entire Android charge cycle. Use the live compensated
++	 * voltage for the sanity check when the ADC is already reporting.
++	 */
++	if (!is_first_poweron && of_machine_is_compatible("teclast,p30")) {
++		int live;
++
++		if (!sc27xx_fgu_get_vbat_ocv(data, &live) &&
++		    live >= 2500000 && live <= 4600000) {
++			dev_info(data->dev, "warm boot OCV: latched %d, live %d uV\n",
++				 ocv, live);
++			ocv = live;
++		}
++	}
+ 	data->boot_volt = ocv;
+ 
+ 	/*
+-- 
+2.56.0
+
