@@ -67,3 +67,4 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0061-trusty-virtio-select-ARCH_HAS_DMA_OPS-for-custom-dma.patch` | trusty: virtio: select ARCH_HAS_DMA_OPS for custom |
 | `0062-power-supply-sc27xx-hand-off-P30-battery-SOC-across-dual-boots.patch` | Hand off battery SOC across dual boots |
 | `0063-power-supply-sc27xx-use-live-OCV-on-P30-warm-boots.patch` | Use live OCV on P30 warm boots |
+| `0064-drm-sprd-drain-the-previous-vblank-wait-before-DPMS-shutdown.patch` | Drain previous vblank wait before DPMS shutdown |

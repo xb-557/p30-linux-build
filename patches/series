@@ -61,3 +61,4 @@
 0061-trusty-virtio-select-ARCH_HAS_DMA_OPS-for-custom-dma.patch
 0062-power-supply-sc27xx-hand-off-P30-battery-SOC-across-dual-boots.patch
 0063-power-supply-sc27xx-use-live-OCV-on-P30-warm-boots.patch
+0064-drm-sprd-drain-the-previous-vblank-wait-before-DPMS-shutdown.patch
