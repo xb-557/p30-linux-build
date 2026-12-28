@@ -64,3 +64,7 @@
 0064-drm-sprd-drain-the-previous-vblank-wait-before-DPMS-shutdown.patch
 0065-wifi-sc23xx-retry-unpublished-SIPC-TX-batches.patch
 0066-media-sprd-recover-ISP-queues-on-rapid-restart.patch
+0067-wifi-sc23xx-close-before-wiphy-lock.patch
+0068-rpmsg-sprd-keep-sblock-credit-on-full-ring.patch
+0069-wifi-sc23xx-retry-unpublished-rx-and-tx.patch
+0070-wifi-sc23xx-p30-sleep-guard-and-aggregation-switch.patch

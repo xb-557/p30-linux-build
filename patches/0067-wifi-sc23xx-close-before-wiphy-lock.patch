@@ -1,0 +1,25 @@
+From 4b9e57c9842f0159f43204fa965672bfee1582d5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 18:22:46 +0800
+Subject: [PATCH] wifi: sc23xx: close live interfaces before taking the wiphy
+ lock
+
+---
+ drivers/net/wireless/unisoc/main.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/net/wireless/unisoc/main.c b/drivers/net/wireless/unisoc/main.c
+index 115162eae..da3aee79a 100644
+--- a/drivers/net/wireless/unisoc/main.c
++++ b/drivers/net/wireless/unisoc/main.c
+@@ -764,6 +764,10 @@ void sc23xx_unregister_device(struct sc23xx_dev *sdev)
+ 	unregister_inetaddr_notifier(&sdev->inetaddr_nb);
+ 
+ 	rtnl_lock();
++	/* NETDEV_GOING_DOWN takes the wiphy mutex in cfg80211_leave().
++	 * Close running interfaces under RTNL before unregistering them.
++	 */
++	cfg80211_shutdown_all_interfaces(sdev->wiphy);
+ 	wiphy_lock(sdev->wiphy);
+ 	for (i = 0; i < SC23XX_VIF_NUM; i++) {
+ 		mutex_lock(&sdev->vif_lock);

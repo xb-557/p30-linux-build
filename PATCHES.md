@@ -70,3 +70,7 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0064-drm-sprd-drain-the-previous-vblank-wait-before-DPMS-shutdown.patch` | Drain previous vblank wait before DPMS shutdown |
 | `0065-wifi-sc23xx-retry-unpublished-SIPC-TX-batches.patch` | Retry unpublished SIPC TX batches and clear stale WLAN queues |
 | `0066-media-sprd-recover-ISP-queues-on-rapid-restart.patch` | Restore ISP registers after reset and unblock single-queue streamoff |
+| `0067-wifi-sc23xx-close-before-wiphy-lock.patch` | Close live interfaces before the wiphy lock |
+| `0068-rpmsg-sprd-keep-sblock-credit-on-full-ring.patch` | Preserve SBLOCK credits on ring saturation |
+| `0069-wifi-sc23xx-retry-unpublished-rx-and-tx.patch` | Retry unpublished RX and TX lists without holding up interface close |
+| `0070-wifi-sc23xx-p30-sleep-guard-and-aggregation-switch.patch` | P30 firmware sleep guard and optional TX aggregation control |

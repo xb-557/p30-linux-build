@@ -1,0 +1,105 @@
+From 337eed71386cace4c4ff527fc400fc4da42f9984 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 18:22:47 +0800
+Subject: [PATCH] wifi: sc23xx: guard P30 firmware sleep and expose aggregation
+ test switch
+
+---
+ drivers/net/wireless/unisoc/cmd.c  | 36 ++++++++++++++++++------------
+ drivers/net/wireless/unisoc/txrx.c |  7 ++++++
+ 2 files changed, 29 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 9fc151777..b930c2525 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -102,7 +102,8 @@ static int sc23xx_cmd_handle_error(struct sc23xx_dev *sdev,
+ 		break;
+ 	}
+ 
+-	wiphy_warn(sdev->wiphy, "command %d status: %s\n", hdr->cmd, err);
++	wiphy_warn(sdev->wiphy, "command %d status: %s (%d)\n",
++		   hdr->cmd, err, hdr->status);
+ 
+ 	return ret;
+ }
+@@ -1414,9 +1415,15 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 		cancel_delayed_work(&sta->tx_ba_setup);
+ }
+ 
++static bool p30_tx_guard = true;
++module_param(p30_tx_guard, bool, 0600);
++MODULE_PARM_DESC(p30_tx_guard, "Defer P30 firmware sleep while TX buffers are outstanding");
++
+ static void sc23xx_handle_fw_pwr_down(struct sc23xx_vif *vif)
+ {
++	struct sc23xx_dev *sdev = vif->sdev;
+ 	struct sk_buff *skb;
++	bool allow;
+ 	int ret;
+ 
+ 	skb = sc23xx_cmd_alloc_skb(CMD_POWER_SAVE, 2, vif->idx);
+@@ -1425,24 +1432,25 @@ static void sc23xx_handle_fw_pwr_down(struct sc23xx_vif *vif)
+ 
+ 	skb_put_u8(skb, SC23XX_POWER_SAVE_FW_PWR_DOWN_ACK);
+ 
+-	mutex_lock(&vif->sdev->pwr_state_lock);
+-
+-	if (vif->sdev->pwr_state != SC23XX_PWR_ACTIVE) {
+-		skb_put_u8(skb, 1);
+-		wiphy_dbg(vif->sdev->wiphy, "firmware suspending\n");
+-	} else {
+-		skb_put_u8(skb, 0);
+-		wiphy_dbg(vif->sdev->wiphy, "not ready to suspend\n");
++	mutex_lock(&sdev->pwr_state_lock);
++	allow = sdev->pwr_state != SC23XX_PWR_ACTIVE;
++	/* The SIPC worker is idle once descriptors have been posted.
++	 * That does not mean the radio has completed the transmissions.
++	 */
++	if (allow && READ_ONCE(p30_tx_guard) && of_machine_is_compatible("teclast,p30")) {
++		spin_lock_irq(&sdev->tx_buf_lock);
++		allow = !sdev->tx_buf_count;
++		spin_unlock_irq(&sdev->tx_buf_lock);
+ 	}
+ 
+-	ret = sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	skb_put_u8(skb, allow);
++	ret = sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
+ 	if (ret)
+ 		netdev_err(vif->wdev.netdev, "failed to send pwr down ack\n");
++	else if (allow && sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
++		sdev->pwr_state = SC23XX_PWR_SUSPENDED;
+ 
+-	if (!ret && vif->sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
+-		vif->sdev->pwr_state = SC23XX_PWR_SUSPENDED;
+-
+-	mutex_unlock(&vif->sdev->pwr_state_lock);
++	mutex_unlock(&sdev->pwr_state_lock);
+ }
+ 
+ // SPDX-License-Identifier: GPL-2.0-only
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index f51281f77..45cbeacdc 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -19,6 +19,10 @@
+  * increasing them is guaranteed to have the desired effect.
+  */
+ 
++static bool p30_no_agg;
++module_param(p30_no_agg, bool, 0600);
++MODULE_PARM_DESC(p30_no_agg, "Request unaggregated P30 station data for coexistence tests");
++
+ static unsigned int max_tx_buf_param = 200;
+ 
+ module_param_named(max_tx_buf, max_tx_buf_param, uint, 0600);
+@@ -501,6 +505,9 @@ void sc23xx_tx_prepare(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 
+ 	hdr->common.type = SC23XX_HDR_TYPE_DATA;
+ 	hdr->common.ctx_id = vif->idx;
++	if (READ_ONCE(p30_no_agg) && vif->mode == SC23XX_MODE_STATION &&
++	    of_machine_is_compatible("teclast,p30"))
++		tx_flags |= SC23XX_TX_NO_AGGREGATION;
+ 	put_unaligned_le16(tx_len, &hdr->pkt_len);
+ 	hdr->offset = sizeof(*hdr);
+ 	hdr->tx_flags = tx_flags;

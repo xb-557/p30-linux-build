@@ -1,0 +1,101 @@
+From 897bf10a6fc164176dfc4a53ea199b583b4a00a6 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 18:22:46 +0800
+Subject: [PATCH] wifi: sc23xx: retry unpublished RX and TX lists without
+ blocking close
+
+---
+ drivers/net/wireless/unisoc/sipc.c | 44 ++++++++++++++++--------------
+ 1 file changed, 24 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/sipc.c b/drivers/net/wireless/unisoc/sipc.c
+index bb9a519ad..cee3110d8 100644
+--- a/drivers/net/wireless/unisoc/sipc.c
++++ b/drivers/net/wireless/unisoc/sipc.c
+@@ -57,7 +57,7 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 	struct sc23xx_dev *sdev = &sipc_priv->sdev;
+ 	struct sc23xx_tx_addr_list *tx_list;
+ 	struct sc23xx_rx_addr_free_list *rx_list;
+-	unsigned int len, tx_len = 0;
++	unsigned int rx_len = 0, tx_len = 0;
+ 	unsigned int generation = 0;
+ 	bool progressed;
+ 	int ret;
+@@ -73,7 +73,7 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 		goto free_tx_list;
+ 
+ 	while (!kthread_should_stop()) {
+-		if (!tx_len && !sc23xx_tx_fill_needed(sdev) &&
++		if (!rx_len && !tx_len && !sc23xx_tx_fill_needed(sdev) &&
+ 		    !sc23xx_rx_fill_needed(sdev)) {
+ 			mutex_lock(&sdev->pwr_state_lock);
+ 			if (sdev->pwr_state == SC23XX_PWR_ACTIVE)
+@@ -104,6 +104,7 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 		mutex_lock(&sdev->submit_lock);
+ 		if (generation != sdev->tx_generation) {
+ 			generation = sdev->tx_generation;
++			rx_len = 0;
+ 			tx_len = 0;
+ 		}
+ 		if (!atomic_read(&sdev->open_count)) {
+@@ -112,39 +113,42 @@ static int sc23xx_sipc_tx_task(void *priv)
+ 		}
+ 		progressed = false;
+ 
+-		if (!sc23xx_rx_fill_addr_list(sdev, rx_list, &len,
+-					      SC23XX_SIPC_MAX_RX_BUF_ADDRS)) {
+-			progressed = true;
+-			ret = rpmsg_send(sipc_priv->data0, rx_list, len);
+-			if (ret)
+-				wiphy_err(sdev->wiphy, "rx refill failed: %d\n",
+-					  ret);
++		/* Only discard a batch after SBLOCK has published it or the
++		 * last interface closed. RX storage is already counted and TX
++		 * buffers have already been removed from the software queue.
++		 * Never wait for firmware credits while holding submit_lock.
++		 */
++		if (!rx_len && sc23xx_rx_fill_needed(sdev) &&
++		    sc23xx_rx_fill_addr_list(sdev, rx_list, &rx_len,
++					     SC23XX_SIPC_MAX_RX_BUF_ADDRS))
++			rx_len = 0;
++		if (rx_len) {
++			ret = rpmsg_trysend(sipc_priv->data0, rx_list, rx_len);
++			if (!ret) {
++				rx_len = 0;
++				progressed = true;
++			} else if (ret != -EAGAIN) {
++				wiphy_err_ratelimited(sdev->wiphy,
++						      "rx refill failed: %d, retrying\n", ret);
++			}
+ 		}
+ 
+-		/*
+-		 * SBLOCK errors precede publication of the ring write pointer.
+-		 * Keep the exact batch for retry. It is already off tx_queue
+-		 * and cannot receive a firmware completion until published.
+-		 */
+ 		if (!tx_len && sc23xx_tx_fill_needed(sdev) &&
+ 		    sc23xx_tx_fill_addr_list(sdev, tx_list, &tx_len,
+ 					     SC23XX_SIPC_MAX_TX_BUF_ADDRS))
+ 			tx_len = 0;
+ 		if (tx_len) {
+-			ret = rpmsg_send(sipc_priv->data0, tx_list, tx_len);
++			ret = rpmsg_trysend(sipc_priv->data0, tx_list, tx_len);
+ 			if (!ret) {
+ 				tx_len = 0;
+ 				progressed = true;
+-			} else {
++			} else if (ret != -EAGAIN) {
+ 				wiphy_err_ratelimited(sdev->wiphy,
+ 						      "data tx failed: %d, retrying\n", ret);
+ 			}
+ 		}
+ 		mutex_unlock(&sdev->submit_lock);
+-		if (tx_len)
+-			schedule_timeout_interruptible(msecs_to_jiffies(100));
+-
+-		if (!progressed && sc23xx_rx_fill_needed(sdev))
++		if (rx_len || tx_len || (!progressed && sc23xx_rx_fill_needed(sdev)))
+ 			schedule_timeout_interruptible(msecs_to_jiffies(20));
+ 	}
+ 

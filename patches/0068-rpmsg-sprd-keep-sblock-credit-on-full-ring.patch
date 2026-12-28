@@ -1,0 +1,32 @@
+From fa8637413dbed3a3fc147c3627b811617ae54f25 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 18:22:46 +0800
+Subject: [PATCH] rpmsg: sprd: preserve SBLOCK pool credits on a full TX ring
+
+---
+ drivers/rpmsg/sprd_sipc_sblock.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/rpmsg/sprd_sipc_sblock.c b/drivers/rpmsg/sprd_sipc_sblock.c
+index 672f48b7f..8772ccb7b 100644
+--- a/drivers/rpmsg/sprd_sipc_sblock.c
++++ b/drivers/rpmsg/sprd_sipc_sblock.c
+@@ -139,8 +139,6 @@ static int __sipc_sblock_send(struct sipc_sblock *sblock, const void *data,
+ 		   sizeof(struct sblock_blk_header);
+ 	blk_addr = readl(&pool_blk->addr);
+ 
+-	writel(pool_i + 1, pool_rdptr);
+-
+ 	ring_i = readl(ring_wrptr);
+ 	if ((ring_i - readl(ring_rdptr)) >= sblock->tx_blk_count) {
+ 		dev_err(channel->parent, "channel %d: block available but ring is full\n",
+@@ -149,6 +147,9 @@ static int __sipc_sblock_send(struct sipc_sblock *sblock, const void *data,
+ 		goto out;
+ 	}
+ 
++	/* A failed submission must leave the pool entry available. */
++	writel(pool_i + 1, pool_rdptr);
++
+ 	blk = sblock->tx_ring_virt +
+ 	      (ring_i % sblock->tx_blk_count) *
+ 	      sizeof(struct sblock_blk_header);
