@@ -74,3 +74,4 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0068-rpmsg-sprd-keep-sblock-credit-on-full-ring.patch` | Preserve SBLOCK credits on ring saturation |
 | `0069-wifi-sc23xx-retry-unpublished-rx-and-tx.patch` | Retry unpublished RX and TX lists without holding up interface close |
 | `0070-wifi-sc23xx-p30-sleep-guard-and-aggregation-switch.patch` | P30 firmware sleep guard and optional TX aggregation control |
+| `0071-wifi-sc23xx-reconcile-failed-close-before-open.patch` | Retain DMA mappings on unconfirmed CLOSE and retry before OPEN |

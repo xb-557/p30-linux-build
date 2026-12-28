@@ -1,0 +1,166 @@
+From 276eac49191e368177547f70390cb70b06487b4e Mon Sep 17 00:00:00 2001
+From: P30 Mainline Port <p30@localhost>
+Date: Mon, 28 Dec 2026 19:14:46 +0800
+Subject: [PATCH] wifi: sc23xx: retain DMA after failed CLOSE and reconcile
+ before OPEN
+
+A timed-out CLOSE was followed by repeated OPEN ARG_ERROR on P30. Preserve the firmware context and retry CLOSE before opening a new interface. Do not tear down shared mappings until all contexts have acknowledged CLOSE. Unwind failed regulatory setup too.
+---
+ drivers/net/wireless/unisoc/cmd.c    | 13 +++++---
+ drivers/net/wireless/unisoc/cmd.h    |  1 +
+ drivers/net/wireless/unisoc/sc23xx.h |  4 ++-
+ drivers/net/wireless/unisoc/vif.c    | 48 ++++++++++++++++++++++++++--
+ 4 files changed, 58 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index b930c2525..56d19c87b 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -219,19 +219,24 @@ static int sc23xx_cmd_set_ie(struct sc23xx_vif *vif, u8 type,
+ 	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
+ }
+ 
+-int sc23xx_cmd_close(struct sc23xx_vif *vif)
++int sc23xx_cmd_close_ctx(struct sc23xx_dev *sdev, u8 idx, u8 mode)
+ {
+ 	struct sc23xx_req_close *req;
+ 	struct sk_buff *skb;
+ 
+-	skb = sc23xx_cmd_alloc_skb(CMD_CLOSE, sizeof(*req), vif->idx);
++	skb = sc23xx_cmd_alloc_skb(CMD_CLOSE, sizeof(*req), idx);
+ 	if (!skb)
+ 		return -ENOMEM;
+ 
+ 	req = skb_put(skb, sizeof(*req));
+-	req->mode = vif->mode;
++	req->mode = mode;
+ 
+-	return sc23xx_send_cmd_wait(vif->sdev, skb, NULL, 0);
++	return sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
++}
++
++int sc23xx_cmd_close(struct sc23xx_vif *vif)
++{
++	return sc23xx_cmd_close_ctx(vif->sdev, vif->idx, vif->mode);
+ }
+ 
+ int sc23xx_cmd_set_power_save(struct sc23xx_vif *vif, bool enabled)
+diff --git a/drivers/net/wireless/unisoc/cmd.h b/drivers/net/wireless/unisoc/cmd.h
+index 295c83024..95ec99e9d 100644
+--- a/drivers/net/wireless/unisoc/cmd.h
++++ b/drivers/net/wireless/unisoc/cmd.h
+@@ -13,6 +13,7 @@ int sc23xx_stop_ap(struct wiphy *, struct net_device *, unsigned int);
+ int sc23xx_change_beacon(struct wiphy *, struct net_device *, struct cfg80211_ap_update *);
+ int sc23xx_del_station(struct wiphy *, struct wireless_dev *, struct station_del_parameters *);
+ int sc23xx_cmd_open(struct sc23xx_vif *vif, const u8 *mac_addr);
++int sc23xx_cmd_close_ctx(struct sc23xx_dev *sdev, u8 idx, u8 mode);
+ int sc23xx_cmd_close(struct sc23xx_vif *vif);
+ int sc23xx_cmd_set_power_save(struct sc23xx_vif *vif, bool enabled);
+ int sc23xx_cmd_set_suspend(struct sc23xx_vif *vif, bool suspend);
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+index 1c8675432..4a58b510d 100644
+--- a/drivers/net/wireless/unisoc/sc23xx.h
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -119,6 +119,8 @@ struct sc23xx_dev {
+ 	/* Serialize SIPC descriptor publication with the last interface close. */
+ 	struct mutex submit_lock;
+ 	unsigned int tx_generation;
++	/* An unacknowledged CLOSE may still own DMA mappings. */
++	u8 pending_close[SC23XX_VIF_NUM];
+ 	spinlock_t tx_queue_lock;
+ 	struct list_head tx_queue;
+ 	wait_queue_head_t tx_wait;
+@@ -162,7 +164,7 @@ bool sc23xx_rx_fill_needed(struct sc23xx_dev *sdev);
+ 
+ static inline bool sc23xx_tx_fill_needed(struct sc23xx_dev *sdev)
+ {
+-	return !list_empty(&sdev->tx_queue);
++	return atomic_read(&sdev->open_count) > 0 && !list_empty(&sdev->tx_queue);
+ }
+ 
+ static inline int sc23xx_tx_cmd(struct sc23xx_dev *sdev, struct sk_buff *skb)
+diff --git a/drivers/net/wireless/unisoc/vif.c b/drivers/net/wireless/unisoc/vif.c
+index de08b5ebd..7b05324cb 100644
+--- a/drivers/net/wireless/unisoc/vif.c
++++ b/drivers/net/wireless/unisoc/vif.c
+@@ -55,11 +55,45 @@ static const char *sc23xx_vif_idx_to_string(u8 idx)
+ 	return "unknown type";
+ }
+ 
++/* ndo_stop cannot report a failed firmware CLOSE to the networking core.
++ * Keep the old context ID and mode even if the netdev is deleted. Never
++ * publish a new generation before the last owner has released the rings.
++ */
++static int sc23xx_finish_close(struct sc23xx_dev *sdev)
++{
++	bool recovered = false;
++	int i, ret = 0;
++
++	mutex_lock(&sdev->submit_lock);
++	for (i = 0; i < SC23XX_VIF_NUM; i++) {
++		if (!sdev->pending_close[i])
++			continue;
++
++		ret = sc23xx_cmd_close_ctx(sdev, i, sdev->pending_close[i]);
++		if (ret)
++			goto out;
++
++		sdev->pending_close[i] = 0;
++		recovered = true;
++	}
++	if (recovered && !atomic_read(&sdev->open_count))
++		sc23xx_free_txrx_buffers(sdev);
++out:
++	mutex_unlock(&sdev->submit_lock);
++	return ret;
++}
++
++static int sc23xx_close(struct net_device *ndev);
++
+ static int sc23xx_open(struct net_device *ndev)
+ {
+ 	struct sc23xx_vif *vif = netdev_priv(ndev);
+ 	int ret;
+ 
++	ret = sc23xx_finish_close(vif->sdev);
++	if (ret)
++		return ret;
++
+ 	/* Restore the original carrier state when switching back to STA. */
+ 	vif->ap_igtk = 0;
+ 	if (vif->mode == SC23XX_MODE_AP)
+@@ -85,6 +119,8 @@ static int sc23xx_open(struct net_device *ndev)
+ 	if (ret) {
+ 		wiphy_err(vif->sdev->wiphy,
+ 			  "failed to send initial regdomain to firmware\n");
++		netif_stop_queue(ndev);
++		sc23xx_close(ndev);
+ 		return ret;
+ 	}
+ 
+@@ -103,13 +139,19 @@ static int sc23xx_close(struct net_device *ndev)
+ 	cancel_work_sync(&vif->mc_work);
+ 	mutex_lock(&vif->sdev->submit_lock);
+ 	ret = sc23xx_cmd_close(vif);
+-	if (ret)
+-		netdev_warn(ndev, "firmware close failed: %d\n", ret);
++	if (ret) {
++		vif->sdev->pending_close[vif->idx] = vif->mode;
++		netdev_warn(ndev, "CLOSE ctx=%u failed: %d, retaining DMA (tx=%u rx=%d)\n",
++			    vif->idx, ret, READ_ONCE(vif->sdev->tx_buf_count),
++			    atomic_read(&vif->sdev->rx_buf_count));
++	}
+ 
+ 	clear_bit(SC23XX_FLAG_OPENED, &vif->flags);
+ 	if (atomic_dec_return(&vif->sdev->open_count) == 0) {
+ 		vif->sdev->tx_generation++;
+-		sc23xx_free_txrx_buffers(vif->sdev);
++		if (!memchr_inv(vif->sdev->pending_close, 0,
++				sizeof(vif->sdev->pending_close)))
++			sc23xx_free_txrx_buffers(vif->sdev);
+ 	}
+ 	mutex_unlock(&vif->sdev->submit_lock);
+ 
+-- 
+2.56.0
+

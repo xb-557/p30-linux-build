@@ -68,3 +68,4 @@
 0068-rpmsg-sprd-keep-sblock-credit-on-full-ring.patch
 0069-wifi-sc23xx-retry-unpublished-rx-and-tx.patch
 0070-wifi-sc23xx-p30-sleep-guard-and-aggregation-switch.patch
+0071-wifi-sc23xx-reconcile-failed-close-before-open.patch
