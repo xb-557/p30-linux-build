@@ -1,0 +1,167 @@
+From 8bf16518fedceaa4d0d79e33416465138f7f1a38 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Mon, 28 Dec 2026 12:37:54 +0800
+Subject: [PATCH] media: sprd: recover ISP queues and restore registers on
+ rapid restart
+
+An unpaired queue cannot submit frames. Reset the last pipeline without waiting for a second STREAMOFF, cancel active buffers and initialize the hardware even if runtime PM has not yet cycled.
+---
+ .../media/platform/sprd/isp/isp-hw-ums9230.c  | 12 ++++---
+ drivers/media/platform/sprd/isp/isp-video.c   |  1 +
+ drivers/media/platform/sprd/isp/isp.c         | 35 +++++++++++++++++--
+ drivers/media/platform/sprd/isp/isp.h         |  1 +
+ 4 files changed, 42 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/platform/sprd/isp/isp-hw-ums9230.c b/drivers/media/platform/sprd/isp/isp-hw-ums9230.c
+index 6c4ca35a7..2c1f8123a 100644
+--- a/drivers/media/platform/sprd/isp/isp-hw-ums9230.c
++++ b/drivers/media/platform/sprd/isp/isp-hw-ums9230.c
+@@ -79,6 +79,10 @@ static void isp_init_regs(struct sprd_isp *isp)
+ {
+ 	u32 i, val;
+ 
++	/* Release the AXI stop request left by the last STREAMOFF. */
++	val = readl(isp->base + ISP_AXI_ITI2AXIM_CTRL);
++	writel(val & ~ISP_AXI_STOP, isp->base + ISP_AXI_ITI2AXIM_CTRL);
++
+ 	/* Set defaults */
+ 	writel(0x2476, isp->base + ISP_AXI_ARBITER_WQOS);
+ 	writel(0x0076, isp->base + ISP_AXI_ARBITER_RQOS);
+@@ -583,16 +587,16 @@ static irqreturn_t isp_handle_irq(int irq, void *devdata)
+ 	for (; i < SPRD_ISP_NUM_CONTEXTS; i += 2) {
+ 		void __iomem *intc_base = isp->base + isp_intc_base_map[i];
+ 
++		/* Serialize IRQ acknowledgment with reset and restart. */
++		spin_lock(&isp->lock);
+ 		int_sts = readl(intc_base + ISP_INT_INT0);
+ 		writel(int_sts, intc_base + ISP_INT_CLR0);
+ 
+ 		dev_dbg(isp->dev, "ctx%d status %08x\n", i, int_sts);
+ 
+-		if (int_sts & ISP_IRQ_ALL_DONE) {
+-			spin_lock(&isp->lock);
++		if (int_sts & ISP_IRQ_ALL_DONE)
+ 			sprd_isp_process(isp, i);
+-			spin_unlock(&isp->lock);
+-		}
++		spin_unlock(&isp->lock);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+diff --git a/drivers/media/platform/sprd/isp/isp-video.c b/drivers/media/platform/sprd/isp/isp-video.c
+index 4c5384f75..bfe70a915 100644
+--- a/drivers/media/platform/sprd/isp/isp-video.c
++++ b/drivers/media/platform/sprd/isp/isp-video.c
+@@ -367,6 +367,7 @@ static int sprd_isp_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	     node->index == SPRD_ISP_INPUT)) {
+ 		ret = sprd_isp_start(isp, node->ctx_id);
+ 		if (ret) {
++			ctx->streaming &= ~BIT(node->index);
+ 			spin_unlock_irqrestore(&isp->lock, flags);
+ 			goto err_pm_put;
+ 		}
+diff --git a/drivers/media/platform/sprd/isp/isp.c b/drivers/media/platform/sprd/isp/isp.c
+index f169d19c4..226899718 100644
+--- a/drivers/media/platform/sprd/isp/isp.c
++++ b/drivers/media/platform/sprd/isp/isp.c
+@@ -54,6 +54,12 @@ static void sprd_isp_update_crop(struct sprd_isp *isp,
+ 		ctx->output.rect.left, ctx->output.rect.width);
+ }
+ 
++static bool sprd_isp_paired(const struct sprd_isp_ctx *ctx)
++{
++	return (ctx->streaming & BIT(SPRD_ISP_INPUT)) &&
++	       (ctx->streaming & BIT(SPRD_ISP_OUTPUT));
++}
++
+ void sprd_isp_schedule(struct sprd_isp *isp, int ctx_id)
+ {
+ 	struct sprd_isp_ctx *ctx = &isp->context[ctx_id];
+@@ -62,7 +68,7 @@ void sprd_isp_schedule(struct sprd_isp *isp, int ctx_id)
+ 
+ 	lockdep_assert_held(&isp->lock);
+ 
+-	if (ctx->running)
++	if (ctx->running || !sprd_isp_paired(ctx))
+ 		return;
+ 
+ 	if (sprd_isp_get_addrs(&ctx->input, in_addr, in_pitch) &&
+@@ -79,6 +85,15 @@ void sprd_isp_process(struct sprd_isp *isp, int ctx_id)
+ 
+ 	lockdep_assert_held(&isp->lock);
+ 
++	if (!ctx->running)
++		return;
++	if (!sprd_isp_paired(ctx)) {
++		ctx->running = false;
++		sprd_isp_video_cancel(&ctx->input);
++		sprd_isp_video_cancel(&ctx->output);
++		return;
++	}
++
+ 	ctx->slice_idx++;
+ 
+ 	if (ctx->slice_idx < ctx->num_slices) {
+@@ -123,6 +138,12 @@ int sprd_isp_start(struct sprd_isp *isp, int ctx_id)
+ 
+ 	lockdep_assert_held(&isp->lock);
+ 
++	/* STREAMON may precede the delayed runtime suspend after reset. */
++	if (isp->needs_init) {
++		isp->hw->init_regs(isp);
++		isp->needs_init = false;
++	}
++
+ 	ctx->sequence = 0;
+ 
+ 	ret = isp->hw->set_formats(isp, ctx_id);
+@@ -155,17 +176,24 @@ void sprd_isp_try_stop(struct sprd_isp *isp, int ctx_id, int node_idx)
+ 
+ 	ctx->streaming &= ~BIT(node_idx);
+ 
+-	/* Only stop the ISP if no other context is streaming. */
++	/*
++	 * One queue alone cannot run. Waiting for the peer STREAMOFF
++	 * deadlocks a single caller when a frame never completes.
++	 */
+ 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
+-		if (isp->context[i].streaming)
++		if (sprd_isp_paired(&isp->context[i]))
+ 			goto out;
+ 	}
+ 
++	if (isp->needs_init)
++		goto out;
+ 	isp->hw->stop(isp);
++	isp->needs_init = true;
+ 
+ 	/* Return remaining buffers that were being processed. */
+ 	for (i = 0; i < SPRD_ISP_NUM_CONTEXTS; i++) {
+ 		ctx = &isp->context[i];
++		ctx->running = false;
+ 
+ 		sprd_isp_video_cancel(&ctx->input);
+ 		sprd_isp_video_cancel(&ctx->output);
+@@ -423,6 +451,7 @@ static int sprd_isp_runtime_resume(struct device *dev)
+ 	}
+ 
+ 	isp->hw->init_regs(isp);
++	isp->needs_init = false;
+ 
+ 	return 0;
+ }
+diff --git a/drivers/media/platform/sprd/isp/isp.h b/drivers/media/platform/sprd/isp/isp.h
+index 5e74f0374..986cabf2c 100644
+--- a/drivers/media/platform/sprd/isp/isp.h
++++ b/drivers/media/platform/sprd/isp/isp.h
+@@ -98,6 +98,7 @@ struct sprd_isp {
+ 	void __iomem *base;
+ 
+ 	spinlock_t lock;
++	bool needs_init;
+ 	struct sprd_isp_ctx context[SPRD_ISP_NUM_CONTEXTS];
+ };
+ 
+-- 
+2.56.0
+

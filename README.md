@@ -2,11 +2,13 @@
 
 Mainline Linux kernel port for the **Teclast P30 (P5Y6 / Unisoc UMS9230 / T606)** tablet, based on the `ums9230-mainline` Linux `7.1.0-rc1` tree.
 
-This repository is the standalone, reviewable form of the kernel changes (64 patches). The assembled full source tree is published separately as the `p30-linux-full` repository, which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
+This repository is the standalone, reviewable form of the kernel changes (66 patches). The assembled full source tree is published separately as the `p30-linux-full` repository, which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
+
+**Wi-Fi testing** — Build `8bf16518f` showed intermittent gateway and HTTPS failures on both bands without a TX timeout. Patch 65 covers unpublished batches only. Keep a known-good boot backup.
 
 ## Contents
 
-- `patches/0001..0064-*.patch` + `patches/series` — the complete 64-commit patch series
+- `patches/0001..0066-*.patch` + `patches/series` — the complete 66-commit patch series
 - `arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts` — final board device tree
 - `arch/arm64/configs/p30.config` — P30 config fragment (Debian / Arch Linux ARM / Fedora rootfs compatible)
 - `initramfs/init` — built-in initramfs script (auto-detects F2FS / ext4 / Btrfs)
@@ -14,7 +16,7 @@ This repository is the standalone, reviewable form of the kernel changes (64 pat
 - `PATCHES.md` — patch list with subjects
 - `COPYING`, `LICENSES/` — Linux kernel license terms
 
-`base.rev` records the port's reference baseline (`ums9230-mainline` Linux `7.1.0-rc1`) and the final tree after the 64 patches. The original build repository used a squashed baseline commit; for publishing as a kernel fork, apply the series onto the real upstream/community base with its full history:
+`base.rev` records the port's reference baseline (`ums9230-mainline` Linux `7.1.0-rc1`) and the final tree after the 66 patches. The original build repository used a squashed baseline commit; for publishing as a kernel fork, apply the series onto the real upstream/community base with its full history:
 
 ```bash
 git clone --branch ums9230 https://codeberg.org/ums9230-mainline/linux linux-p30
@@ -75,7 +77,7 @@ The final `p30.dtb` and `Image` are written under `arch/arm64/boot/` in the buil
 
 Known issues and pending work: long-term DPMS stability after patch 0064, camera tuning, PanVK stability, CPU7 deep-idle workaround, and hardware-specific calibration data that must stay on-device.
 
-## What is in the 64 patches
+## What is in the 66 patches
 
 The series includes board bring-up, driver fixes and upstreamable changes across:
 
@@ -100,3 +102,6 @@ The Linux kernel and these changes are provided under **GPL-2.0 WITH Linux-sysca
 
 - `p30-mainline` — device support, recipes, build/flash scripts, docs
 - `p30-libva-sprd-vsp` — standalone MIT VA-API driver for VSP IP20
+
+Patches 65 and 66 address SC23xx TX queue recovery and ISP stream
+restart. Keep the CPU7 deep idle guard and HS200 settings enabled.

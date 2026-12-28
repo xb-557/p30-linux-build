@@ -62,3 +62,5 @@
 0062-power-supply-sc27xx-hand-off-P30-battery-SOC-across-dual-boots.patch
 0063-power-supply-sc27xx-use-live-OCV-on-P30-warm-boots.patch
 0064-drm-sprd-drain-the-previous-vblank-wait-before-DPMS-shutdown.patch
+0065-wifi-sc23xx-retry-unpublished-SIPC-TX-batches.patch
+0066-media-sprd-recover-ISP-queues-on-rapid-restart.patch
