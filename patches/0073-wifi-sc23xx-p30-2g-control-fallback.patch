@@ -1,0 +1,154 @@
+From 72a9c926b0efab7b43e79a05f238cf474330fd86 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 29 Dec 2026 01:26:20 +0800
+Subject: [PATCH] wifi: sc23xx: route subsequent P30 2.4 GHz ARP and DNS via
+ data after firmware refusal
+
+---
+ drivers/net/wireless/unisoc/cmd.c    | 18 ++++++++++++++++++
+ drivers/net/wireless/unisoc/sc23xx.h |  1 +
+ drivers/net/wireless/unisoc/txrx.c   | 24 ++++++++++++++++++++----
+ drivers/net/wireless/unisoc/vif.h    |  1 +
+ 4 files changed, 40 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 56d19c87b..166fca4cf 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -92,6 +92,10 @@ static int sc23xx_cmd_handle_error(struct sc23xx_dev *sdev,
+ 	case SC23XX_CMD_STATUS_LENGTH_ERROR:
+ 		err = "LENGTH_ERROR";
+ 		break;
++	case SC23XX_CMD_STATUS_ERROR:
++		err = "ERROR";
++		ret = -EREMOTEIO;
++		break;
+ 	case SC23XX_CMD_STATUS_OTHER_ERROR:
+ 		err = "OTHER_ERROR";
+ 		ret = -EREMOTEIO;
+@@ -167,6 +171,16 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 	}
+ 
+ 	if (rhdr->status < 0) {
++		u8 ctx = hdr->common.ctx_id;
++
++		/* Only an explicit refusal, never a timeout or mismatched reply.
++		 * Do not replay a packet that may have reached the air.
++		 */
++		if (hdr->cmd == CMD_TX_DATA && ctx < SC23XX_VIF_NUM &&
++		    rhdr->common.ctx_id == ctx &&
++		    rhdr->status == SC23XX_CMD_STATUS_ERROR)
++			WRITE_ONCE(sdev->cmd_data_until[ctx], (jiffies + 5 * HZ) ?: 1);
++
+ 		ret = sc23xx_cmd_handle_error(sdev, rhdr);
+ 		dev_kfree_skb(rskb);
+ 		goto out;
+@@ -1175,6 +1189,10 @@ static void sc23xx_handle_connect(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 		cfg80211_roamed(vif->wdev.netdev, &roam_info, GFP_KERNEL);
+ 	}
+ 
++	WRITE_ONCE(vif->sdev->cmd_data_until[vif->idx], 0);
++	WRITE_ONCE(vif->p30_sta_2g, vif->mode == SC23XX_MODE_STATION &&
++		   sc23xx_channel_is_2ghz(hdr->channel) &&
++		   of_machine_is_compatible("teclast,p30"));
+ 	WRITE_ONCE(vif->state, SC23XX_STATE_CONNECTED);
+ 	schedule_work(&vif->mc_work);
+ }
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+index 4a58b510d..8766ea5b1 100644
+--- a/drivers/net/wireless/unisoc/sc23xx.h
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -106,6 +106,7 @@ struct sc23xx_dev {
+ 	struct sk_buff_head rsp_q;
+ 	wait_queue_head_t rsp_wait;
+ 	struct workqueue_struct *evt_wq;
++	unsigned long cmd_data_until[SC23XX_VIF_NUM];
+ 	struct sk_buff_head special_tx_q;
+ 	struct work_struct special_tx_work;
+ 	struct notifier_block inetaddr_nb;
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index dd21e9f0a..c86fdeaff 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -19,6 +19,10 @@
+  * increasing them is guaranteed to have the desired effect.
+  */
+ 
++static unsigned int p30_ctrl_2g = 1;
++module_param(p30_ctrl_2g, uint, 0600);
++MODULE_PARM_DESC(p30_ctrl_2g, "P30 2.4 GHz STA ARP/DNS data path: 0 legacy, 1 adaptive, 2 force");
++
+ static bool p30_no_agg;
+ module_param(p30_no_agg, bool, 0600);
+ MODULE_PARM_DESC(p30_no_agg, "Request unaggregated P30 station data for coexistence tests");
+@@ -332,7 +336,8 @@ static u8 sc23xx_find_sta_lut_index(struct sc23xx_vif *vif, const u8 *dest,
+ 	return lut_idx;
+ }
+ 
+-static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags)
++static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags,
++				   bool use_data)
+ {
+ 	struct ethhdr eh_buf, *eh;
+ 	u16 proto;
+@@ -348,6 +353,9 @@ static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags)
+ 		*tx_flags = 0;
+ 		return true;
+ 	case ETH_P_ARP:
++		if (use_data)
++			return false;
++		fallthrough;
+ 	case 0x890d: /* TDLS */
+ 	case 0x88c7: /* RSN preauth */
+ 		*tx_flags = SC23XX_TX_NO_AGGREGATION;
+@@ -368,7 +376,7 @@ static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags)
+ 		sport = ntohs(udph->source);
+ 		dport = ntohs(udph->dest);
+ 		if (sport == 67 || sport == 68 || dport == 67 || dport == 68 ||
+-		    sport == 53 || dport == 53) {
++		    (!use_data && (sport == 53 || dport == 53))) {
+ 			*tx_flags = 0;
+ 			return true;
+ 		}
+@@ -395,7 +403,7 @@ static bool sc23xx_is_special_data(struct sk_buff *skb, u8 *tx_flags)
+ 		sport = ntohs(udph->source);
+ 		dport = ntohs(udph->dest);
+ 		if (sport == 546 || sport == 547 || dport == 546 || dport == 547 ||
+-		    sport == 53 || dport == 53) {
++		    (!use_data && (sport == 53 || dport == 53))) {
+ 			*tx_flags = 0;
+ 			return true;
+ 		}
+@@ -415,8 +423,16 @@ bool sc23xx_tx_special_data(struct sc23xx_vif *vif, struct sk_buff *skb)
+ 	size_t pad = sdev->use_dma ? sizeof(struct sc23xx_addr) : 0;
+ 	u16 eth_len;
+ 	u8 tx_flags = 0, lut_idx;
++	bool use_data = false;
++
++	if (READ_ONCE(vif->p30_sta_2g) && vif->mode == SC23XX_MODE_STATION) {
++		unsigned long until = READ_ONCE(sdev->cmd_data_until[vif->idx]);
++		unsigned int mode = READ_ONCE(p30_ctrl_2g);
++
++		use_data = mode == 2 || (mode == 1 && until && time_before(jiffies, until));
++	}
+ 
+-	if (!sc23xx_is_special_data(skb, &tx_flags))
++	if (!sc23xx_is_special_data(skb, &tx_flags, use_data))
+ 		return false;
+ 
+ 	if (skb_queue_len(&sdev->special_tx_q) >= 128 || skb->len > 1600)
+diff --git a/drivers/net/wireless/unisoc/vif.h b/drivers/net/wireless/unisoc/vif.h
+index 6d32618da..c404a14ff 100644
+--- a/drivers/net/wireless/unisoc/vif.h
++++ b/drivers/net/wireless/unisoc/vif.h
+@@ -51,6 +51,7 @@ struct sc23xx_vif {
+ 	struct work_struct ip_notify_work;
+ 	__be32 ipv4_addr;
+ 	u8 ap_igtk;
++	bool p30_sta_2g;
+ 
+ 	enum sc23xx_connect_state state;
+ 	u8 bssid[ETH_ALEN];
+-- 
+2.56.0
+
