@@ -71,3 +71,4 @@
 0071-wifi-sc23xx-reconcile-failed-close-before-open.patch
 0072-wifi-sc23xx-prepare-linear-tx-frames.patch
 0073-wifi-sc23xx-p30-2g-control-fallback.patch
+0074-wifi-sc23xx-bound-command-timeouts-on-p30.patch

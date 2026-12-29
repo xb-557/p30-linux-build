@@ -1,0 +1,155 @@
+From e28efd0a407c07e607fefd257da051f840d7a095 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 29 Dec 2026 12:20:04 +0800
+Subject: [PATCH] wifi: sc23xx: bound stalled command queues and wake after
+ lost sleep ACK on P30
+
+---
+ drivers/net/wireless/unisoc/cmd.c  | 29 +++++++++++++++++++++++------
+ drivers/net/wireless/unisoc/sipc.c | 21 ++++++++++++++++++++-
+ drivers/net/wireless/unisoc/txrx.c | 20 ++++++++++++++++++++
+ 3 files changed, 63 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index 166fca4cf..b7beff096 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -116,6 +116,7 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 				struct sk_buff **ret_skb, size_t min_rsp_len)
+ {
+ 	struct sc23xx_cmd_hdr *hdr, *rhdr;
++	unsigned long deadline;
+ 	struct sk_buff *rskb;
+ 	int ret;
+ 
+@@ -144,11 +145,17 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 	if (ret)
+ 		goto out;
+ 
++	deadline = jiffies + msecs_to_jiffies(SC23XX_CMD_TIMEOUT);
+ retry_dequeue:
+-	wait_event_timeout(sdev->rsp_wait, !skb_queue_empty(&sdev->rsp_q),
+-			   msecs_to_jiffies(SC23XX_CMD_TIMEOUT));
++	/* Late replies must not restart the timeout for this command. */
++	{
++		long left = deadline - jiffies;
+ 
+-	rskb = skb_dequeue(&sdev->rsp_q);
++		if (left > 0)
++			wait_event_timeout(sdev->rsp_wait, !skb_queue_empty(&sdev->rsp_q),
++					   left);
++		rskb = left > 0 ? skb_dequeue(&sdev->rsp_q) : NULL;
++	}
+ 	if (!rskb) {
+ 		wiphy_warn(sdev->wiphy, "command %d timeout\n", hdr->cmd);
+ 		ret = -ETIMEDOUT;
+@@ -157,6 +164,10 @@ static int sc23xx_send_cmd_wait(struct sc23xx_dev *sdev, struct sk_buff *skb,
+ 
+ 	/* Check that the response is correct and for the right command */
+ 	rhdr = (void *)rskb->data;
++	if (rskb->len < sizeof(*rhdr)) {
++		dev_kfree_skb(rskb);
++		goto retry_dequeue;
++	}
+ 	if (rskb->len < (sizeof(*rhdr) + min_rsp_len) ||
+ 	    rskb->len < le16_to_cpu(rhdr->len) || rhdr->cmd != hdr->cmd ||
+ 	    rhdr->timestamp != hdr->timestamp) {
+@@ -1462,15 +1473,21 @@ static void sc23xx_handle_fw_pwr_down(struct sc23xx_vif *vif)
+ 	 */
+ 	if (allow && READ_ONCE(p30_tx_guard) && of_machine_is_compatible("teclast,p30")) {
+ 		spin_lock_irq(&sdev->tx_buf_lock);
+-		allow = !sdev->tx_buf_count;
++		allow = !sdev->tx_buf_count && skb_queue_empty(&sdev->special_tx_q);
+ 		spin_unlock_irq(&sdev->tx_buf_lock);
+ 	}
+ 
+ 	skb_put_u8(skb, allow);
+ 	ret = sc23xx_send_cmd_wait(sdev, skb, NULL, 0);
+ 	if (ret)
+-		netdev_err(vif->wdev.netdev, "failed to send pwr down ack\n");
+-	else if (allow && sdev->pwr_state == SC23XX_PWR_HOST_IDLE)
++		netdev_err(vif->wdev.netdev, "pwr down ack (allow=%d) failed: %d\n",
++			   allow, ret);
++
++	/* An ACK may have reached the radio even if its reply was lost.
++	 * Require a wake handshake before publishing more DMA descriptors.
++	 */
++	if (allow && sdev->pwr_state == SC23XX_PWR_HOST_IDLE &&
++	    (!ret || (ret == -ETIMEDOUT && of_machine_is_compatible("teclast,p30"))))
+ 		sdev->pwr_state = SC23XX_PWR_SUSPENDED;
+ 
+ 	mutex_unlock(&sdev->pwr_state_lock);
+diff --git a/drivers/net/wireless/unisoc/sipc.c b/drivers/net/wireless/unisoc/sipc.c
+index cee3110d8..ba4e83397 100644
+--- a/drivers/net/wireless/unisoc/sipc.c
++++ b/drivers/net/wireless/unisoc/sipc.c
+@@ -3,6 +3,8 @@
+  * Copyright (C) 2025 Otto Pflüger
+  */
+ 
++#include <linux/delay.h>
++#include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/rpmsg.h>
+ 
+@@ -42,8 +44,25 @@ static int sc23xx_sipc_callback(struct rpmsg_device *rpdev, void *buf,
+ static int sc23xx_sipc_tx_cmd(struct sc23xx_dev *sdev, struct sk_buff *skb)
+ {
+ 	struct sc23xx_sipc *sipc_priv = container_of(sdev, struct sc23xx_sipc, sdev);
++	unsigned long deadline;
++	int ret;
+ 
+-	return rpmsg_send(sipc_priv->cmd, skb->data, skb->len);
++	/* Keep the original channel initialization wait. Once open, do not
++	 * hold cmd_lock for a full SBLOCK credit timeout on a dead radio.
++	 * Only -EAGAIN guarantees that no ring entry has been published.
++	 */
++	if (!atomic_read(&sdev->open_count) || !of_machine_is_compatible("teclast,p30"))
++		return rpmsg_send(sipc_priv->cmd, skb->data, skb->len);
++
++	deadline = jiffies + msecs_to_jiffies(500);
++	do {
++		ret = rpmsg_trysend(sipc_priv->cmd, skb->data, skb->len);
++		if (ret != -EAGAIN)
++			return ret;
++		usleep_range(2000, 4000);
++	} while (time_before(jiffies, deadline));
++
++	return -ENOBUFS;
+ }
+ 
+ static const struct sc23xx_bus_ops sc23xx_sipc_ops = {
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index c86fdeaff..da40f34ce 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -478,6 +478,26 @@ void sc23xx_special_tx_work(struct work_struct *work)
+ 			wiphy_warn_ratelimited(sdev->wiphy,
+ 					       "special CMD_TX_DATA failed: %d\n", ret);
+ 		dev_kfree_skb(skb);
++		if ((ret == -ETIMEDOUT || ret == -ENOBUFS) &&
++		    of_machine_is_compatible("teclast,p30")) {
++			/* Disconnect and key installation flush this worker.
++			 * Drop only unsent packets for the timed-out context;
++			 * never touch published DMA or other interfaces.
++			 */
++			struct sk_buff_head stale;
++			struct sk_buff *tmp;
++
++			__skb_queue_head_init(&stale);
++			spin_lock_bh(&sdev->special_tx_q.lock);
++			skb_queue_walk_safe(&sdev->special_tx_q, skb, tmp) {
++				if (skb->cb[0] == ctx_id) {
++					__skb_unlink(skb, &sdev->special_tx_q);
++					__skb_queue_tail(&stale, skb);
++				}
++			}
++			spin_unlock_bh(&sdev->special_tx_q.lock);
++			__skb_queue_purge(&stale);
++		}
+ 	}
+ }
+ 
+-- 
+2.56.0
+
