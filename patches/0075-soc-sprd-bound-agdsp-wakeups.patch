@@ -1,0 +1,164 @@
+From 20b12d7f60e56861063d964c940420235138fd02 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 29 Dec 2026 13:29:50 +0800
+Subject: [PATCH] soc: sprd: bound AGDSP mailbox waits and retry only the
+ wakeup
+
+Serialize blocking sends so a missing TX interrupt cannot indefinitely pin the channel. Defer the ALSA trigger doorbell to a high priority worker and drain it before power off. Keep the shared mailbox controller unchanged.
+---
+ drivers/soc/sprd/sprd-agdsp.c | 68 ++++++++++++++++++++++++++++-------
+ 1 file changed, 55 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/soc/sprd/sprd-agdsp.c b/drivers/soc/sprd/sprd-agdsp.c
+index 6b122b97e..7d0b255fd 100644
+--- a/drivers/soc/sprd/sprd-agdsp.c
++++ b/drivers/soc/sprd/sprd-agdsp.c
+@@ -14,6 +14,7 @@
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <linux/soc/sprd/agdsp.h>
++#include <linux/workqueue.h>
+ 
+ #define UMS9230_AON_AGDSP_ACCESS_REG	0x014C
+ #define UMS9230_AON_AGDSP_ACCESS_EN	BIT(5)
+@@ -53,6 +54,8 @@ struct sprd_agdsp_ipc {
+ 	phys_addr_t smem_phys;
+ 	struct agdsp_smem __iomem *smem_virt;
+ 	spinlock_t msg_lock;
++	struct work_struct trigger_work;
++	struct mutex tx_lock;
+ 	struct mutex cmd_lock;
+ 	u16 last_cmd;
+ 	u16 last_channel;
+@@ -84,13 +87,44 @@ static void agdsp_ipc_callback(struct mbox_client *mbox_client, void *msg_data)
+ 	writel_relaxed(rdptr, &ipc->smem_virt->rx_rdptr);
+ }
+ 
+-int sprd_agdsp_send_msg(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
+-			u32 param0, u32 param1, u32 param2, u32 param3)
++/*
++ * A lost TX interrupt used to leave every subsequent wakeup queued behind
++ * one active request. A blocking client lets the mailbox core retire that
++ * request on timeout. Serialize senders since tx_complete is per channel.
++ * Only repeat the doorbell, never the command already in shared memory.
++ */
++static int agdsp_kick(struct sprd_agdsp_ipc *ipc)
++{
++	int ret;
++
++	guard(mutex)(&ipc->tx_lock);
++	ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
++	if (ret == -ETIME) {
++		dev_warn_ratelimited(ipc->mbox_client.dev,
++				     "TX completion timeout, retrying DSP wakeup\n");
++		ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
++	}
++
++	return ret < 0 ? ret : 0;
++}
++
++static void agdsp_trigger_work(struct work_struct *work)
++{
++	struct sprd_agdsp_ipc *ipc = container_of(work, struct sprd_agdsp_ipc,
++						  trigger_work);
++	int ret;
++
++	ret = agdsp_kick(ipc);
++	if (ret)
++		dev_err_ratelimited(ipc->mbox_client.dev, "trigger wakeup failed: %d\n", ret);
++}
++
++static void agdsp_enqueue(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
++			  u32 param0, u32 param1, u32 param2, u32 param3)
+ {
+ 	struct agdsp_ring_msg msg;
+ 	unsigned long flags;
+ 	u32 wrptr;
+-	int ret;
+ 
+ 	msg.channel = channel;
+ 	msg.cmd = cmd;
+@@ -107,14 +141,15 @@ int sprd_agdsp_send_msg(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
+ 		    &msg, sizeof(msg));
+ 
+ 	writel(wrptr + 1, &ipc->smem_virt->tx_wrptr);
+-
+-	ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
+-
+ 	spin_unlock_irqrestore(&ipc->msg_lock, flags);
++}
+ 
+-	if (ret < 0)
+-		return ret;
+-
++int sprd_agdsp_send_msg(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
++			u32 param0, u32 param1, u32 param2, u32 param3)
++{
++	/* ALSA trigger can run under a spinlock. Only the doorbell may coalesce. */
++	agdsp_enqueue(ipc, channel, cmd, param0, param1, param2, param3);
++	queue_work(system_highpri_wq, &ipc->trigger_work);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(sprd_agdsp_send_msg);
+@@ -135,11 +170,12 @@ int sprd_agdsp_send_cmd(struct sprd_agdsp_ipc *ipc, u16 channel, u16 cmd,
+ 	ipc->last_channel = channel;
+ 	reinit_completion(&ipc->cmd_response);
+ 
+-	ret = sprd_agdsp_send_msg(ipc, channel, cmd, id, stream,
+-				  ipc->smem_phys, 0);
+-	if (ret)
++	agdsp_enqueue(ipc, channel, cmd, id, stream, ipc->smem_phys, 0);
++	ret = agdsp_kick(ipc);
++	if (ret && ret != -ETIME)
+ 		goto out;
+ 
++	/* The DSP can reply even if the mailbox completion IRQ was lost. */
+ 	ret = wait_for_completion_timeout(&ipc->cmd_response, 5 * HZ);
+ 	if (ret == 0) {
+ 		ret = -ETIMEDOUT;
+@@ -179,7 +215,7 @@ static int agdsp_power_on(struct generic_pm_domain *genpd)
+ 	regmap_set_bits(ipc->aon_apb_regs, UMS9230_AON_AGDSP_ACCESS_REG,
+ 			UMS9230_AON_AGDSP_ACCESS_EN);
+ 
+-	ret = mbox_send_message(ipc->mbox_chan, &agdsp_wakeup_msg);
++	ret = agdsp_kick(ipc);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -194,6 +230,7 @@ static int agdsp_power_off(struct generic_pm_domain *genpd)
+ 	struct sprd_agdsp_ipc *ipc =
+ 		container_of(genpd, struct sprd_agdsp_ipc, genpd);
+ 
++	flush_work(&ipc->trigger_work);
+ 	regmap_clear_bits(ipc->aon_apb_regs, UMS9230_AON_AGDSP_ACCESS_REG,
+ 			  UMS9230_AON_AGDSP_ACCESS_EN);
+ 
+@@ -213,6 +250,8 @@ static int sprd_agdsp_probe(struct platform_device *pdev)
+ 
+ 	spin_lock_init(&ipc->msg_lock);
+ 	mutex_init(&ipc->cmd_lock);
++	mutex_init(&ipc->tx_lock);
++	INIT_WORK(&ipc->trigger_work, agdsp_trigger_work);
+ 	init_completion(&ipc->cmd_response);
+ 
+ 	ipc->aon_apb_regs = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
+@@ -264,6 +303,8 @@ static int sprd_agdsp_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	ipc->mbox_client.tx_block = true;
++	ipc->mbox_client.tx_tout = 100;
+ 	ipc->mbox_client.dev = &pdev->dev;
+ 	ipc->mbox_client.rx_callback = agdsp_ipc_callback;
+ 
+@@ -287,6 +328,7 @@ static void sprd_agdsp_remove(struct platform_device *pdev)
+ {
+ 	struct sprd_agdsp_ipc *ipc = platform_get_drvdata(pdev);
+ 
++	cancel_work_sync(&ipc->trigger_work);
+ 	mbox_free_channel(ipc->mbox_chan);
+ }
+ 
+-- 
+2.56.0
+

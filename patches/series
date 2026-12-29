@@ -72,3 +72,4 @@
 0072-wifi-sc23xx-prepare-linear-tx-frames.patch
 0073-wifi-sc23xx-p30-2g-control-fallback.patch
 0074-wifi-sc23xx-bound-command-timeouts-on-p30.patch
+0075-soc-sprd-bound-agdsp-wakeups.patch
