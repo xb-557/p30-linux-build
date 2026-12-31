@@ -73,3 +73,4 @@
 0073-wifi-sc23xx-p30-2g-control-fallback.patch
 0074-wifi-sc23xx-bound-command-timeouts-on-p30.patch
 0075-soc-sprd-bound-agdsp-wakeups.patch
+0076-wifi-sc23xx-defer-p30-station-tx-ba.patch

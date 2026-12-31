@@ -79,3 +79,4 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0073-wifi-sc23xx-p30-2g-control-fallback.patch` | P30 2.4 GHz station: route subsequent ARP and UDP DNS over data for five seconds after CMD_TX_DATA status -6 |
 | `0074-wifi-sc23xx-bound-command-timeouts-on-p30.patch` | Bound command waits, discard unsent backlog on timeout and wake after lost sleep ACK |
 | `0075-soc-sprd-bound-agdsp-wakeups.patch` | Bound audio DSP mailbox waits and retry wakeups without repeating commands. |
+| `0076-wifi-sc23xx-defer-p30-station-tx-ba.patch` | Wait for ten data frames on the selected P30 station peer before TX BA setup and space retries by three seconds. |

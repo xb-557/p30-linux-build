@@ -1,0 +1,146 @@
+From 7c35a584e93db7e09d65b4de92db57e50997ca11 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 31 Dec 2026 15:30:56 +0800
+Subject: [PATCH] wifi: sc23xx: defer P30 station TX BA until data traffic
+
+Wait for ten data packets on the selected peer before negotiating TID 0. Space retries three seconds apart and wait for traffic after DELTXBA. Leave AP initiation and the RX reorder path alone.
+---
+ drivers/net/wireless/unisoc/cmd.c    | 26 +++++++++++++++++++-------
+ drivers/net/wireless/unisoc/sc23xx.h |  2 ++
+ drivers/net/wireless/unisoc/txrx.c   | 24 ++++++++++++++++--------
+ 3 files changed, 37 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/net/wireless/unisoc/cmd.c b/drivers/net/wireless/unisoc/cmd.c
+index b7beff096..6a8bd45f4 100644
+--- a/drivers/net/wireless/unisoc/cmd.c
++++ b/drivers/net/wireless/unisoc/cmd.c
+@@ -864,7 +864,7 @@ void sc23xx_cmd_tx_addba_req(struct work_struct *work)
+ 	u16 capab;
+ 	int ret;
+ 
+-	if (!sta->valid || !sta->ht_enabled || !sta->addba_retries)
++	if (!sta->valid || !sta->ht_enabled || !sta->addba_retries || sta->ba_warmup)
+ 		return;
+ 
+ 	skb = sc23xx_cmd_alloc_skb(CMD_ADDBA_REQ, sizeof(*req), sta->ctx_id);
+@@ -894,7 +894,7 @@ void sc23xx_cmd_tx_addba_req(struct work_struct *work)
+ 			   sta_lut_idx, sta->addba_retries);
+ 		if (sta->addba_retries)
+ 			queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
+-					   msecs_to_jiffies(2000));
++					   msecs_to_jiffies(sta->defer_tx_ba ? 3000 : 2000));
+ 		else {
+ 			spin_lock_irq(&sdev->sta_lock);
+ 			sta->ba_retry_after = (jiffies + 30 * HZ) ?: 1;
+@@ -1371,10 +1371,10 @@ static void sc23xx_handle_ba_mgmt(struct sc23xx_dev *sdev, struct sk_buff *skb)
+ 			  hdr->sta_lut_index);
+ 		sta = &sdev->sta[hdr->sta_lut_index - SC23XX_STA_IDX_MIN];
+ 		spin_lock_irq(&sdev->sta_lock);
+-		sta->ba_retry_after = 0;
++		sta->ba_retry_after = sta->defer_tx_ba ? (jiffies + 3 * HZ) ?: 1 : 0;
+ 		sta->addba_retries = 3;
+ 		spin_unlock_irq(&sdev->sta_lock);
+-		if (sta->ht_enabled)
++		if (sta->ht_enabled && !sta->defer_tx_ba)
+ 			queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup,
+ 					   msecs_to_jiffies(1000));
+ 		break;
+@@ -1406,6 +1406,7 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ {
+ 	struct sc23xx_evt_sta_lut_ind *hdr;
+ 	struct sc23xx_sta *sta;
++	bool defer = false;
+ 
+ 	hdr = skb_pull_data(skb, sizeof(*hdr));
+ 	if (!hdr) {
+@@ -1427,7 +1428,20 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 	    hdr->action != SC23XX_UPD_LUT_IDX)
+ 		sc23xx_rx_reorder_flush_sta(sdev, sta);
+ 
++	if (of_machine_is_compatible("teclast,p30") && hdr->ctx_id < SC23XX_VIF_NUM) {
++		struct sc23xx_vif *vif;
++		int idx;
++
++		idx = srcu_read_lock(&sdev->vif_srcu);
++		vif = srcu_dereference(sdev->vif[hdr->ctx_id], &sdev->vif_srcu);
++		defer = vif && vif->mode == SC23XX_MODE_STATION;
++		srcu_read_unlock(&sdev->vif_srcu, idx);
++	}
++
++	cancel_delayed_work(&sta->tx_ba_setup);
+ 	spin_lock_irq(&sdev->sta_lock);
++	sta->defer_tx_ba = defer;
++	sta->ba_warmup = defer ? 10 : 0;
+ 	if (hdr->action == SC23XX_ADD_LUT_IDX ||
+ 	    hdr->action == SC23XX_UPD_LUT_IDX) {
+ 		sta->ba_retry_after = 0;
+@@ -1443,10 +1457,8 @@ static void sc23xx_handle_sta_lut_index(struct sc23xx_dev *sdev, struct sk_buff
+ 	}
+ 	spin_unlock_irq(&sdev->sta_lock);
+ 
+-	if (sta->ht_enabled)
++	if (sta->ht_enabled && !defer)
+ 		queue_delayed_work(sdev->evt_wq, &sta->tx_ba_setup, 0);
+-	else
+-		cancel_delayed_work(&sta->tx_ba_setup);
+ }
+ 
+ static bool p30_tx_guard = true;
+diff --git a/drivers/net/wireless/unisoc/sc23xx.h b/drivers/net/wireless/unisoc/sc23xx.h
+index 8766ea5b1..54f5e021d 100644
+--- a/drivers/net/wireless/unisoc/sc23xx.h
++++ b/drivers/net/wireless/unisoc/sc23xx.h
+@@ -74,6 +74,8 @@ struct sc23xx_sta {
+ 	bool valid;
+ 	bool ht_enabled;
+ 	u8 addba_retries;
++	bool defer_tx_ba;
++	u8 ba_warmup;
+ 	unsigned long ba_retry_after;
+ 	u8 ctx_id;
+ 	u8 addr[ETH_ALEN];
+diff --git a/drivers/net/wireless/unisoc/txrx.c b/drivers/net/wireless/unisoc/txrx.c
+index da40f34ce..ba20b341f 100644
+--- a/drivers/net/wireless/unisoc/txrx.c
++++ b/drivers/net/wireless/unisoc/txrx.c
+@@ -306,14 +306,6 @@ static u8 sc23xx_find_sta_lut_index(struct sc23xx_vif *vif, const u8 *dest,
+ 		if (!sta->valid || sta->ctx_id != vif->idx)
+ 			continue;
+ 
+-		if (trigger_ba && vif->mode == SC23XX_MODE_STATION &&
+-		    sta->ht_enabled && sta->ba_retry_after &&
+-		    time_after_eq(jiffies, sta->ba_retry_after)) {
+-			sta->ba_retry_after = 0;
+-			sta->addba_retries = 3;
+-			queue_delayed_work(vif->sdev->evt_wq, &sta->tx_ba_setup, 0);
+-		}
+-
+ 		/* use first entry as fallback in STA mode */
+ 		if (vif->mode != SC23XX_MODE_AP && !lut_idx)
+ 			lut_idx = i;
+@@ -323,6 +315,22 @@ static u8 sc23xx_find_sta_lut_index(struct sc23xx_vif *vif, const u8 *dest,
+ 			break;
+ 		}
+ 	}
++	/* Count only ordinary data for the selected peer. On P30 the
++	 * firmware needs traffic before the first TID 0 ADDBA request.
++	 */
++	if (lut_idx && trigger_ba && vif->mode == SC23XX_MODE_STATION) {
++		struct sc23xx_sta *sta = &vif->sdev->sta[lut_idx - SC23XX_STA_IDX_MIN];
++		bool start = false;
++
++		if (sta->ht_enabled && sta->ba_warmup)
++			start = !--sta->ba_warmup;
++		if (sta->ht_enabled && !sta->ba_warmup && (start || sta->ba_retry_after) &&
++		    (!sta->ba_retry_after || time_after_eq(jiffies, sta->ba_retry_after))) {
++			sta->ba_retry_after = 0;
++			sta->addba_retries = 3;
++			queue_delayed_work(vif->sdev->evt_wq, &sta->tx_ba_setup, 0);
++		}
++	}
+ 	spin_unlock_irqrestore(&vif->sdev->sta_lock, flags);
+ 
+ 	if (!lut_idx) {
+-- 
+2.56.0
+
