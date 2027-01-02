@@ -1,0 +1,201 @@
+From 7c84fc8e8fc42a75cfebdbfacf029faad7a7fe43 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 2 Jan 2027 16:07:47 +0800
+Subject: [PATCH] rpmsg: sprd: replace P30 DDR trial with opt-in runtime floors
+
+---
+ drivers/rpmsg/sprd_sipc_core.c | 145 ++++++++++++++++++++-------------
+ 1 file changed, 90 insertions(+), 55 deletions(-)
+
+diff --git a/drivers/rpmsg/sprd_sipc_core.c b/drivers/rpmsg/sprd_sipc_core.c
+index 0f303a655..69cb3f825 100644
+--- a/drivers/rpmsg/sprd_sipc_core.c
++++ b/drivers/rpmsg/sprd_sipc_core.c
+@@ -34,6 +34,8 @@ struct p30_dfs {
+ 	u16 expected;
+ 	bool stale;
+ 	bool published;
++	bool fault;
++	u32 floor;
+ 	int result;
+ 	u32 value;
+ };
+@@ -208,7 +210,7 @@ struct rpmsg_endpoint *sipc_create_ept(struct sprd_sipc *sipc,
+ }
+ 
+ /* P5Y6 CM4 opens a raw SMSG endpoint, not a shared-buffer channel.
+- * Keep the DFS trial opt-in. Only use verified P5Y6 floors.
++ * Keep scaling opt-in. Only use verified P5Y6 floors.
+  */
+ #define P30_DFS_CHANNEL		22
+ #define P30_DFS_REQUEST		13
+@@ -392,72 +394,105 @@ static int p30_dfs_floor(struct sprd_sipc *sipc, u32 floor)
+ 	return -ERANGE;
+ }
+ 
+-static ssize_t p30_ddr_trial_store(struct device *dev, struct device_attribute *attr,
+-				   const char *buf, size_t count)
++/* Cached policy only. Reading it never wakes CM4. */
++static ssize_t p30_ddr_policy_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+ 	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
+ 	struct p30_dfs *dfs = &sipc->dfs;
+-	u32 freq, enabled, automatic, initial;
+-	static const u32 floors[] = { 768, 256, 768 };
+-	unsigned int i;
+-	int ret, undo = 0;
+ 
+-	if (!sysfs_streq(buf, "test"))
+-		return -EINVAL;
+-	if (!mutex_trylock(&dfs->reader))
+-		return -EBUSY;
++	if (READ_ONCE(dfs->fault))
++		return sysfs_emit(buf, "error\n");
++	return sysfs_emit(buf, "%u\n", READ_ONCE(dfs->floor));
++}
+ 
+-	ret = p30_dfs_state(sipc, &initial, &enabled, &automatic);
+-	if (ret)
+-		goto out;
+-	if (enabled || automatic || initial != 1600) {
+-		ret = -EBUSY;
+-		goto out;
++static int p30_dfs_stop(struct sprd_sipc *sipc, bool restore)
++{
++	struct p30_dfs *dfs = &sipc->dfs;
++	u32 freq, enabled, automatic;
++	int ret = 0;
++
++	/* Disabling DFS freezes the current rate. Raise it first. */
++	if (restore)
++		ret = p30_dfs_floor(sipc, 1600);
++	ret |= p30_dfs_restore(sipc, P30_DFS_AUTO_OFF);
++	ret |= p30_dfs_restore(sipc, P30_DFS_DISABLE);
++	if (p30_dfs_state(sipc, &freq, &enabled, &automatic) || ret ||
++	    enabled || automatic || freq != 1600) {
++		WRITE_ONCE(dfs->fault, true);
++		dev_err(&sipc->dev, "DDR restore unverified, reboot required\n");
++		return -EIO;
+ 	}
++	WRITE_ONCE(dfs->floor, 0);
++	dev_info(&sipc->dev, "DDR restored freq=1600 enabled=0 auto=0\n");
++	return 0;
++}
+ 
+-	dev_info(dev, "DDR trial start freq=%u\n", initial);
+-	ret = p30_dfs_xfer(sipc, P30_DFS_ENABLE, NULL);
+-	if (!ret)
+-		ret = p30_dfs_table(sipc, initial);
+-	if (!ret)
+-		ret = p30_dfs_xfer(sipc, P30_DFS_AUTO_ON, NULL);
+-	if (!ret) {
+-		for (i = 0; i < ARRAY_SIZE(floors); i++) {
+-			ret = p30_dfs_floor(sipc, floors[i]);
+-			if (ret)
+-				break;
+-			msleep(1500);
+-			ret = p30_dfs_state(sipc, &freq, &enabled, &automatic);
+-			if (ret)
+-				break;
+-			dev_info(dev, "DDR trial floor=%u freq=%u enabled=%u auto=%u\n",
+-				 floors[i], freq, enabled, automatic);
+-			if (freq < floors[i] || freq > initial || enabled != 1 || automatic != 1) {
+-				ret = -EIO;
+-				break;
+-			}
++static int p30_dfs_policy(struct sprd_sipc *sipc, u32 floor)
++{
++	struct p30_dfs *dfs = &sipc->dfs;
++	u32 freq, enabled, automatic;
++	int ret;
++
++	if (dfs->fault)
++		return -EIO;
++	if (!floor)
++		return dfs->floor ? p30_dfs_stop(sipc, true) : 0;
++
++	if (!dfs->floor) {
++		/* A sleep notification must never activate an idle policy. */
++		if (floor != 768)
++			return -EINVAL;
++		ret = p30_dfs_state(sipc, &freq, &enabled, &automatic);
++		if (ret)
++			return ret;
++		if (enabled || automatic || freq != 1600)
++			return -EBUSY;
++		ret = p30_dfs_xfer(sipc, P30_DFS_ENABLE, NULL);
++		if (!ret)
++			ret = p30_dfs_table(sipc, freq);
++		if (ret) {
++			p30_dfs_stop(sipc, false);
++			return ret;
+ 		}
+-		/* Disabling DFS freezes the current rate. Raise it first. */
+-		undo = p30_dfs_floor(sipc, initial);
++		ret = p30_dfs_xfer(sipc, P30_DFS_AUTO_ON, NULL);
++		if (ret)
++			goto rollback;
+ 	}
+-
+-	/* Both flags were off. Attempt both restores even if one fails. */
+-	undo |= p30_dfs_restore(sipc, P30_DFS_AUTO_OFF);
+-	undo |= p30_dfs_restore(sipc, P30_DFS_DISABLE);
+-	if (p30_dfs_state(sipc, &freq, &enabled, &automatic) || undo ||
+-	    enabled || automatic || freq != initial) {
+-		dev_err(dev, "DDR trial restore unverified, reboot required\n");
++	ret = p30_dfs_floor(sipc, floor);
++	if (!ret)
++		ret = p30_dfs_state(sipc, &freq, &enabled, &automatic);
++	if (!ret && (freq < floor || freq > 1600 || enabled != 1 || automatic != 1))
+ 		ret = -EIO;
+-	} else {
+-		dev_info(dev, "DDR trial restored freq=%u enabled=0 auto=0\n", freq);
++	if (!ret) {
++		WRITE_ONCE(dfs->floor, floor);
++		return 0;
+ 	}
+-out:
++rollback:
++	p30_dfs_stop(sipc, true);
++	return ret;
++}
++
++static ssize_t p30_ddr_policy_store(struct device *dev, struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
++	struct p30_dfs *dfs = &sipc->dfs;
++	int ret;
++
++	if (mutex_lock_interruptible(&dfs->reader))
++		return -ERESTARTSYS;
++	if (sysfs_streq(buf, "on"))
++		ret = p30_dfs_policy(sipc, 768);
++	else if (sysfs_streq(buf, "off"))
++		ret = p30_dfs_policy(sipc, 0);
++	else if (sysfs_streq(buf, "sleep") || sysfs_streq(buf, "wake"))
++		ret = dfs->floor ? p30_dfs_policy(sipc, sysfs_streq(buf, "sleep") ? 256 : 768) : 0;
++	else
++		ret = -EINVAL;
+ 	mutex_unlock(&dfs->reader);
+-	if (ret)
+-		return ret;
+-	return count;
++	return ret ? ret : (ssize_t)count;
+ }
+-static DEVICE_ATTR_WO(p30_ddr_trial);
++static DEVICE_ATTR_RW(p30_ddr_policy);
+ 
+ static ssize_t p30_ddr_freq_show(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+@@ -481,7 +516,7 @@ static struct attribute *p30_ddr_attrs[] = {
+ 	&dev_attr_p30_ddr_freq.attr,
+ 	&dev_attr_p30_ddr_enabled.attr,
+ 	&dev_attr_p30_ddr_auto.attr,
+-	&dev_attr_p30_ddr_trial.attr,
++	&dev_attr_p30_ddr_policy.attr,
+ 	NULL,
+ };
+ 
+-- 
+2.56.0
