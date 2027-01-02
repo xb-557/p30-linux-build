@@ -76,3 +76,4 @@
 0076-wifi-sc23xx-defer-p30-station-tx-ba.patch
 0077-rpmsg-sprd-query-p30-ddr-dfs.patch
 0078-rpmsg-sprd-trial-p30-ddr-dfs.patch
+0079-rpmsg-sprd-restore-p30-ddr-dfs.patch

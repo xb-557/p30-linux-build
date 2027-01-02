@@ -1,0 +1,209 @@
+From f9ad35a04a09626a89c2eedf15a2e0ef5b05b35f Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 2 Jan 2027 15:55:37 +0800
+Subject: [PATCH] rpmsg: sprd: verify DDR table and raise P30 floor before DFS
+ shutdown
+
+---
+ drivers/rpmsg/sprd_sipc_core.c | 108 +++++++++++++++++++++++++++------
+ 1 file changed, 88 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/rpmsg/sprd_sipc_core.c b/drivers/rpmsg/sprd_sipc_core.c
+index d591ef0df..e6eb9bca1 100644
+--- a/drivers/rpmsg/sprd_sipc_core.c
++++ b/drivers/rpmsg/sprd_sipc_core.c
+@@ -31,7 +31,7 @@ struct p30_dfs {
+ 	bool online;
+ 	bool acknowledged;
+ 	bool waiting;
+-	bool control;
++	u16 expected;
+ 	bool stale;
+ 	bool published;
+ 	int result;
+@@ -208,11 +208,13 @@ struct rpmsg_endpoint *sipc_create_ept(struct sprd_sipc *sipc,
+ }
+ 
+ /* P5Y6 CM4 opens a raw SMSG endpoint, not a shared-buffer channel.
+- * Keep the DFS trial opt-in. Never vote for a specific rate.
++ * Keep the DFS trial opt-in. Only use verified P5Y6 floors.
+  */
+ #define P30_DFS_CHANNEL		22
+ #define P30_DFS_REQUEST		13
+ #define P30_DFS_RESPONSE	14
++#define P30_DFS_VOTE		0x000
++#define P30_DFS_TABLE		0x505
+ #define P30_DFS_ENABLE		0x300
+ #define P30_DFS_DISABLE		0x305
+ #define P30_DFS_AUTO_ON		0x310
+@@ -240,7 +242,7 @@ static void p30_dfs_rx(struct sprd_sipc *sipc, const struct sipc_msg *msg)
+ 	} else if (msg->type == P30_DFS_RESPONSE && dfs->waiting) {
+ 		/* Stock queries share a common GET response code. */
+ 		dfs->result = -EREMOTEIO;
+-		if (msg->cmd == (dfs->control ? P30_DFS_ENABLE : P30_DFS_GET_FREQ))
++		if (msg->cmd == dfs->expected)
+ 			dfs->result = 0;
+ 		else
+ 			dev_warn(&sipc->dev, "DDR unexpected response %#x\n", msg->cmd);
+@@ -251,7 +253,7 @@ static void p30_dfs_rx(struct sprd_sipc *sipc, const struct sipc_msg *msg)
+ 	spin_unlock_irqrestore(&dfs->lock, flags);
+ }
+ 
+-static int p30_dfs_xfer(struct sprd_sipc *sipc, u16 cmd, u32 *value)
++static int p30_dfs_msg(struct sprd_sipc *sipc, u16 cmd, u32 arg, u32 *value)
+ {
+ 	struct p30_dfs *dfs = &sipc->dfs;
+ 	unsigned long flags;
+@@ -272,16 +274,21 @@ static int p30_dfs_xfer(struct sprd_sipc *sipc, u16 cmd, u32 *value)
+ 	}
+ 
+ 	reinit_completion(&dfs->done);
+-	dfs->control = !value;
++	if (cmd == P30_DFS_VOTE)
++		dfs->expected = P30_DFS_VOTE;
++	else
++		dfs->expected = value ? P30_DFS_GET_FREQ : P30_DFS_ENABLE;
+ 	dfs->waiting = true;
+-	ret = __sipc_send(sipc, P30_DFS_CHANNEL, P30_DFS_REQUEST, cmd, 0);
++	ret = __sipc_send(sipc, P30_DFS_CHANNEL, P30_DFS_REQUEST, cmd, arg);
+ 	if (ret) {
+ 		dfs->waiting = false;
+ 		goto out;
+ 	}
+ 	spin_unlock_irqrestore(&dfs->lock, flags);
+ 
+-	wait_for_completion_timeout(&dfs->done, msecs_to_jiffies(value ? 500 : 2000));
++	wait_for_completion_timeout(&dfs->done, msecs_to_jiffies(cmd == P30_DFS_TABLE ||
++							    (!value && cmd != P30_DFS_VOTE) ?
++							    2000 : 500));
+ 	spin_lock_irqsave(&dfs->lock, flags);
+ 	if (dfs->waiting) {
+ 		/* There is no sequence number. Never reuse a timed-out endpoint. */
+@@ -298,6 +305,11 @@ static int p30_dfs_xfer(struct sprd_sipc *sipc, u16 cmd, u32 *value)
+ 	return ret;
+ }
+ 
++static int p30_dfs_xfer(struct sprd_sipc *sipc, u16 cmd, u32 *value)
++{
++	return p30_dfs_msg(sipc, cmd, 0, value);
++}
++
+ static ssize_t p30_dfs_read(struct device *dev, char *buf, u16 cmd)
+ {
+ 	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
+@@ -340,13 +352,58 @@ static int p30_dfs_restore(struct sprd_sipc *sipc, u16 cmd)
+ 	return p30_dfs_xfer(sipc, cmd, NULL);
+ }
+ 
++/* The stock P5Y6 scene table has eight entries indexed from zero. */
++static int p30_dfs_table(struct sprd_sipc *sipc, u32 initial)
++{
++	u32 rate, last = 0;
++	bool lcdon = false;
++	int i, ret;
++
++	for (i = 0; i < 8; i++) {
++		ret = p30_dfs_msg(sipc, P30_DFS_TABLE, i, &rate);
++		if (ret)
++			return ret;
++		dev_info(&sipc->dev, "DDR table[%d]=%u\n", i, rate);
++		if (rate <= last || (!i && rate != 256))
++			return -ERANGE;
++		if (rate == 768)
++			lcdon = true;
++		last = rate;
++	}
++	return lcdon && last == initial ? 0 : -ERANGE;
++}
++
++/* A vote supplies a minimum. The firmware may choose a higher rate. */
++static int p30_dfs_floor(struct sprd_sipc *sipc, u32 floor)
++{
++	u32 freq;
++	int i, ret;
++
++	ret = p30_dfs_msg(sipc, P30_DFS_VOTE, floor, NULL);
++	if (ret)
++		return ret;
++	for (i = 0; i < 10; i++) {
++		msleep(50);
++		ret = p30_dfs_xfer(sipc, P30_DFS_GET_FREQ, &freq);
++		if (ret)
++			return ret;
++		if (freq >= floor && freq <= 1600) {
++			dev_info(&sipc->dev, "DDR floor=%u freq=%u\n", floor, freq);
++			return 0;
++		}
++	}
++	return -ERANGE;
++}
++
+ static ssize_t p30_ddr_trial_store(struct device *dev, struct device_attribute *attr,
+ 				   const char *buf, size_t count)
+ {
+ 	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
+ 	struct p30_dfs *dfs = &sipc->dfs;
+ 	u32 freq, enabled, automatic, initial;
+-	int ret, undo, i;
++	static const u32 floors[] = { 768, 256, 768 };
++	unsigned int i;
++	int ret, undo = 0;
+ 
+ 	if (!sysfs_streq(buf, "test"))
+ 		return -EINVAL;
+@@ -356,30 +413,41 @@ static ssize_t p30_ddr_trial_store(struct device *dev, struct device_attribute *
+ 	ret = p30_dfs_state(sipc, &initial, &enabled, &automatic);
+ 	if (ret)
+ 		goto out;
+-	if (enabled || automatic || !initial) {
++	if (enabled || automatic || initial != 1600) {
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+ 
+ 	dev_info(dev, "DDR trial start freq=%u\n", initial);
+ 	ret = p30_dfs_xfer(sipc, P30_DFS_ENABLE, NULL);
++	if (!ret)
++		ret = p30_dfs_table(sipc, initial);
+ 	if (!ret)
+ 		ret = p30_dfs_xfer(sipc, P30_DFS_AUTO_ON, NULL);
+-	for (i = 0; !ret && i < 10; i++) {
+-		msleep(1000);
+-		ret = p30_dfs_state(sipc, &freq, &enabled, &automatic);
+-		if (ret)
+-			break;
+-		dev_info(dev, "DDR trial freq=%u enabled=%u auto=%u\n",
+-			 freq, enabled, automatic);
+-		if (!freq || enabled != 1 || automatic != 1)
+-			ret = -EIO;
++	if (!ret) {
++		for (i = 0; i < ARRAY_SIZE(floors); i++) {
++			ret = p30_dfs_floor(sipc, floors[i]);
++			if (ret)
++				break;
++			msleep(1500);
++			ret = p30_dfs_state(sipc, &freq, &enabled, &automatic);
++			if (ret)
++				break;
++			dev_info(dev, "DDR trial floor=%u freq=%u enabled=%u auto=%u\n",
++				 floors[i], freq, enabled, automatic);
++			if (freq < floors[i] || freq > initial || enabled != 1 || automatic != 1) {
++				ret = -EIO;
++				break;
++			}
++		}
++		/* Disabling DFS freezes the current rate. Raise it first. */
++		undo = p30_dfs_floor(sipc, initial);
+ 	}
+ 
+ 	/* Both flags were off. Attempt both restores even if one fails. */
+-	undo = p30_dfs_restore(sipc, P30_DFS_AUTO_OFF);
++	undo |= p30_dfs_restore(sipc, P30_DFS_AUTO_OFF);
+ 	undo |= p30_dfs_restore(sipc, P30_DFS_DISABLE);
+-	if (undo || p30_dfs_state(sipc, &freq, &enabled, &automatic) ||
++	if (p30_dfs_state(sipc, &freq, &enabled, &automatic) || undo ||
+ 	    enabled || automatic || freq != initial) {
+ 		dev_err(dev, "DDR trial restore unverified, reboot required\n");
+ 		ret = -EIO;
+-- 
+2.56.0
