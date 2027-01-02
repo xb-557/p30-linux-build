@@ -92,6 +92,8 @@ Known issues and pending work: long-term DPMS stability after patch 0064, camera
 
 On the PMSYS SIPC device, root can read `p30_ddr_freq`, `p30_ddr_enabled` and `p30_ddr_auto`. The first read acknowledges the firmware OPEN. Each read requests one value without changing the frequency policy. A missing OPEN returns ENOTCONN. After a 500 ms timeout the endpoint rejects further reads until reinitialization because responses have no sequence number. These awake samples cannot establish DDR self-refresh during suspend. On P5Y6 the firmware reported frequency 1600 with both DFS flags at 0 across 24 display-on samples, five under memory load and seven with the display off. The CRTC was inactive and the GPU runtime-suspended during the display-off check. The tablet was charging over USB and had not entered system suspend.
 
+**P5Y6 test warning.** Leave `p30_ddr_trial` unused. In the first hardware trial, all ten samples reported 256 with both flags enabled. Disabling both flags left the frequency at 256. The restoration check returned EIO and a normal Linux reboot restored 1600 with both flags off. Do not wire this trial into a boot or suspend hook. Load scaling and energy savings remain unverified.
+
 Patch 78 adds an opt-in, root-only `p30_ddr_trial` on the same device. Writing `test` requires both flags off. It requests firmware DFS and automatic mode, samples ten times at one-second intervals, then requests both modes off and checks the initial frequency and flags. It never sets a target rate. Keep the system awake, save work and prepare a reboot path before testing. A firmware hang may prevent cleanup. Reboot if restoration cannot be verified. No trial runs at boot.
 
 ## What is in the 78 patches
