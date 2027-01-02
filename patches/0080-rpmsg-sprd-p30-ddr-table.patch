@@ -1,0 +1,49 @@
+From 72eb3c3cff145d7184eab034bc0185263bddca15 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 2 Jan 2027 16:00:19 +0800
+Subject: [PATCH] rpmsg: sprd: check P5Y6 seven DDR rates and zero terminator
+
+---
+ drivers/rpmsg/sprd_sipc_core.c | 19 ++++++++-----------
+ 1 file changed, 8 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/rpmsg/sprd_sipc_core.c b/drivers/rpmsg/sprd_sipc_core.c
+index e6eb9bca1..0f303a655 100644
+--- a/drivers/rpmsg/sprd_sipc_core.c
++++ b/drivers/rpmsg/sprd_sipc_core.c
+@@ -352,25 +352,22 @@ static int p30_dfs_restore(struct sprd_sipc *sipc, u16 cmd)
+ 	return p30_dfs_xfer(sipc, cmd, NULL);
+ }
+ 
+-/* The stock P5Y6 scene table has eight entries indexed from zero. */
++/* The P5Y6 firmware exposes seven rates followed by a zero sentinel. */
+ static int p30_dfs_table(struct sprd_sipc *sipc, u32 initial)
+ {
+-	u32 rate, last = 0;
+-	bool lcdon = false;
+-	int i, ret;
++	static const u32 rates[] = { 256, 384, 512, 768, 1024, 1333, 1600, 0 };
++	unsigned int i;
++	u32 rate;
++	int ret;
+ 
+-	for (i = 0; i < 8; i++) {
++	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+ 		ret = p30_dfs_msg(sipc, P30_DFS_TABLE, i, &rate);
+ 		if (ret)
+ 			return ret;
+-		dev_info(&sipc->dev, "DDR table[%d]=%u\n", i, rate);
+-		if (rate <= last || (!i && rate != 256))
++		if (rate != rates[i])
+ 			return -ERANGE;
+-		if (rate == 768)
+-			lcdon = true;
+-		last = rate;
+ 	}
+-	return lcdon && last == initial ? 0 : -ERANGE;
++	return initial == rates[ARRAY_SIZE(rates) - 2] ? 0 : -ERANGE;
+ }
+ 
+ /* A vote supplies a minimum. The firmware may choose a higher rate. */
+-- 
+2.56.0

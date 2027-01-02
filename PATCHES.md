@@ -83,3 +83,4 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0077-rpmsg-sprd-query-p30-ddr-dfs.patch` | Read DDR frequency and DFS flags through P30 PMSYS channel 22 on demand. |
 | `0078-rpmsg-sprd-trial-p30-ddr-dfs.patch` | Run a bounded, opt-in firmware DDR scaling trial and check restoration. |
 | `0079-rpmsg-sprd-restore-p30-ddr-dfs.patch` | Validate CM4 frequency entries and request the initial DDR floor before disabling DFS. |
+| `0080-rpmsg-sprd-p30-ddr-table.patch` | Match the seven P5Y6 DDR rates and the trailing zero returned by firmware. |

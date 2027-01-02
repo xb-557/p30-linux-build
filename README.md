@@ -2,7 +2,7 @@
 
 Mainline Linux kernel port for the **Teclast P30 (P5Y6 / Unisoc UMS9230 / T606)** tablet, based on the `ums9230-mainline` Linux `7.1.0-rc1` tree.
 
-This repository is the standalone, reviewable form of the kernel changes (79 patches). The assembled full source tree is published separately as the `p30-linux-full` repository, which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
+This repository is the standalone, reviewable form of the kernel changes (80 patches). The assembled full source tree is published separately as the `p30-linux-full` repository, which is directly buildable; this repository remains the patch-series form for review and rebasing onto newer `ums9230-mainline` branches.
 
 Patch 71 retains DMA buffers after an unconfirmed interface close and retries the close before reopening. It does not address all radio packet loss.
 
@@ -19,7 +19,7 @@ requires sustained hardware testing.
 
 ## Contents
 
-- `patches/0001..0079-*.patch` + `patches/series` — the complete 79-commit patch series
+- `patches/0001..0080-*.patch` + `patches/series` — the complete 80-commit patch series
 - `arch/arm64/boot/dts/sprd/ums9230-teclast-p30.dts` — final board device tree
 - `arch/arm64/configs/p30.config` — P30 config fragment (Debian / Arch Linux ARM / Fedora rootfs compatible)
 - `initramfs/init` — built-in initramfs script (auto-detects F2FS / ext4 / Btrfs)
@@ -27,7 +27,7 @@ requires sustained hardware testing.
 - `PATCHES.md` — patch list with subjects
 - `COPYING`, `LICENSES/` — Linux kernel license terms
 
-`base.rev` records the port's reference baseline (`ums9230-mainline` Linux `7.1.0-rc1`) and the final tree after the 79 patches. The original build repository used a squashed baseline commit; for publishing as a kernel fork, apply the series onto the real upstream/community base with its full history:
+`base.rev` records the port's reference baseline (`ums9230-mainline` Linux `7.1.0-rc1`) and the final tree after the 80 patches. The original build repository used a squashed baseline commit; for publishing as a kernel fork, apply the series onto the real upstream/community base with its full history:
 
 ```bash
 git clone --branch ums9230 https://codeberg.org/ums9230-mainline/linux linux-p30
@@ -92,11 +92,11 @@ Known issues and pending work: long-term DPMS stability after patch 0064, camera
 
 On the PMSYS SIPC device, root can read `p30_ddr_freq`, `p30_ddr_enabled` and `p30_ddr_auto`. The first read acknowledges the firmware OPEN. Each read requests one value without changing the frequency policy. A missing OPEN returns ENOTCONN. After a 500 ms timeout the endpoint rejects further reads until reinitialization because responses have no sequence number. These awake samples cannot establish DDR self-refresh during suspend. On P5Y6 the firmware reported frequency 1600 with both DFS flags at 0 across 24 display-on samples, five under memory load and seven with the display off. The CRTC was inactive and the GPU runtime-suspended during the display-off check. The tablet was charging over USB and had not entered system suspend.
 
-**DDR scaling trial (patches 78–79).** Leave the root-only `p30_ddr_trial` out of boot and suspend hooks. Patch 78 froze DDR at 256 after switching off automatic DFS. A normal reboot restored 1600.
+**DDR scaling trial (patches 78–80).** Leave the root-only `p30_ddr_trial` out of boot and suspend hooks. Patch 78 froze DDR at 256 after switching off automatic DFS. A normal reboot restored 1600.
 
-Patch 79 accepts `test` only from the baseline of 1600 with both flags off. It checks the eight firmware table entries before starting automatic mode. It tests minimum requests of 768, 256 and 768, then requests the initial 1600 floor before disabling automatic mode and DFS. This intentionally leaves the last requested floor at 1600 until another vote or reset. It checks the final frequency and flags. Save work and inhibit sleep during testing. Reboot if restoration fails.
+Patch 79 accepts `test` only from the baseline of 1600 with both flags off. Patch 80 checks the seven P5Y6 rates (256, 384, 512, 768, 1024, 1333, 1600) and the trailing zero before starting automatic mode. It tests minimum requests of 768, 256 and 768, then requests the initial 1600 floor before disabling automatic mode and DFS. This intentionally leaves the last requested floor at 1600 until another vote or reset. It checks the final frequency and flags. Save work and inhibit sleep during testing. Reboot if restoration fails.
 
-## What is in the 79 patches
+## What is in the 80 patches
 
 The series includes board bring-up, driver fixes and upstreamable changes across:
 
