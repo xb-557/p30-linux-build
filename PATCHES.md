@@ -81,3 +81,4 @@ Generated from the verified P30 kernel tree; the apply order is listed in `patch
 | `0075-soc-sprd-bound-agdsp-wakeups.patch` | Bound audio DSP mailbox waits and retry wakeups without repeating commands. |
 | `0076-wifi-sc23xx-defer-p30-station-tx-ba.patch` | Wait for ten data frames on the selected P30 station peer before TX BA setup and space retries by three seconds. |
 | `0077-rpmsg-sprd-query-p30-ddr-dfs.patch` | Read DDR frequency and DFS flags through P30 PMSYS channel 22 on demand. |
+| `0078-rpmsg-sprd-trial-p30-ddr-dfs.patch` | Run a bounded, opt-in firmware DDR scaling trial and check restoration. |
