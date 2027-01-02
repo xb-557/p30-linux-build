@@ -90,7 +90,7 @@ Known issues and pending work: long-term DPMS stability after patch 0064, camera
 
 ## P30 DDR diagnostics (patch 77)
 
-On the PMSYS SIPC device, root can read `p30_ddr_freq`, `p30_ddr_enabled` and `p30_ddr_auto`. The first read acknowledges the firmware OPEN. Each read requests one value without changing the frequency policy. A missing OPEN returns ENOTCONN. After a 500 ms timeout the endpoint rejects further reads until reinitialization because responses have no sequence number. These awake samples cannot establish DDR self-refresh during suspend. On P5Y6 the firmware reported frequency 1600 with both DFS flags at 0 across 24 display-on samples and five samples under memory load.
+On the PMSYS SIPC device, root can read `p30_ddr_freq`, `p30_ddr_enabled` and `p30_ddr_auto`. The first read acknowledges the firmware OPEN. Each read requests one value without changing the frequency policy. A missing OPEN returns ENOTCONN. After a 500 ms timeout the endpoint rejects further reads until reinitialization because responses have no sequence number. These awake samples cannot establish DDR self-refresh during suspend. On P5Y6 the firmware reported frequency 1600 with both DFS flags at 0 across 24 display-on samples, five under memory load and seven with the display off. The CRTC was inactive and the GPU runtime-suspended during the display-off check. The tablet was charging over USB and had not entered system suspend.
 
 ## What is in the 77 patches
 
