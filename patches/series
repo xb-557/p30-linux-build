@@ -74,3 +74,4 @@
 0074-wifi-sc23xx-bound-command-timeouts-on-p30.patch
 0075-soc-sprd-bound-agdsp-wakeups.patch
 0076-wifi-sc23xx-defer-p30-station-tx-ba.patch
+0077-rpmsg-sprd-query-p30-ddr-dfs.patch

@@ -1,0 +1,225 @@
+From 8d870809788e00414951a5de5bef474ca6a4b20d Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 2 Jan 2027 15:24:13 +0800
+Subject: [PATCH] rpmsg: sprd: query P30 CM4 DDR DFS state over raw SMSG
+ channel 22
+
+Use only the three stock GET messages after a remote OPEN. Serialize requests and quarantine the endpoint on timeout as replies carry no sequence ID. Do not enable DFS or change memory frequency.
+
+Signed-off-by: Codex <codex@localhost>
+---
+ drivers/rpmsg/sprd_sipc_core.c | 149 ++++++++++++++++++++++++++++++++-
+ 1 file changed, 148 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/rpmsg/sprd_sipc_core.c b/drivers/rpmsg/sprd_sipc_core.c
+index 0144d37be..0aa181dc2 100644
+--- a/drivers/rpmsg/sprd_sipc_core.c
++++ b/drivers/rpmsg/sprd_sipc_core.c
+@@ -23,6 +23,19 @@ struct sipc_msg {
+ 	u32 value;
+ } __packed;
+ 
++struct p30_dfs {
++	struct mutex reader;
++	spinlock_t lock;
++	struct completion done;
++	bool online;
++	bool acknowledged;
++	bool waiting;
++	bool stale;
++	bool published;
++	int result;
++	u32 value;
++};
++
+ struct sprd_sipc {
+ 	struct device dev;
+ 	struct mbox_client mbox_client;
+@@ -39,6 +52,7 @@ struct sprd_sipc {
+ 	bool p30_pmsys;
+ 	atomic_t p30_rx_count;
+ 	atomic_t p30_open_sent;
++	struct p30_dfs dfs;
+ };
+ 
+ int __sipc_send(struct sprd_sipc *sipc, u8 channel, u8 type, u16 cmd, u32 value)
+@@ -47,6 +61,8 @@ int __sipc_send(struct sprd_sipc *sipc, u8 channel, u8 type, u16 cmd, u32 value)
+ 	int ret;
+ 
+ 	msg = kmalloc_obj(*msg, GFP_ATOMIC);
++	if (!msg)
++		return -ENOMEM;
+ 	msg->channel = channel;
+ 	msg->type = type;
+ 	msg->cmd = cmd;
+@@ -189,6 +205,121 @@ struct rpmsg_endpoint *sipc_create_ept(struct sprd_sipc *sipc,
+ 	return channel->ops->setup_ept(channel, rpdev, cb, priv);
+ }
+ 
++/* P5Y6 CM4 opens a raw SMSG endpoint, not a shared-buffer channel.
++ * Keep the stock read-only DFS queries opt-in. Never vote for a rate.
++ */
++#define P30_DFS_CHANNEL		22
++#define P30_DFS_REQUEST		13
++#define P30_DFS_RESPONSE	14
++#define P30_DFS_GET_FREQ	0x500
++#define P30_DFS_GET_ENABLE	0x50a
++#define P30_DFS_GET_AUTO	0x50b
++
++static void p30_dfs_rx(struct sprd_sipc *sipc, const struct sipc_msg *msg)
++{
++	struct p30_dfs *dfs = &sipc->dfs;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dfs->lock, flags);
++	if (msg->type == SMSG_TYPE_CLOSE ||
++	    (msg->type == SMSG_TYPE_OPEN && msg->cmd == SMSG_OPEN_MAGIC)) {
++		dfs->online = msg->type == SMSG_TYPE_OPEN;
++		dfs->acknowledged = false;
++		if (dfs->waiting) {
++			dfs->stale = true;
++			dfs->result = -ECONNRESET;
++			dfs->waiting = false;
++			complete(&dfs->done);
++		}
++	} else if (msg->type == P30_DFS_RESPONSE && dfs->waiting) {
++		/* Stock queries share a common GET response code. */
++		dfs->result = msg->cmd == P30_DFS_GET_FREQ ? 0 : -EREMOTEIO;
++		dfs->value = msg->value;
++		dfs->waiting = false;
++		complete(&dfs->done);
++	}
++	spin_unlock_irqrestore(&dfs->lock, flags);
++}
++
++static ssize_t p30_dfs_read(struct device *dev, char *buf, u16 cmd)
++{
++	struct sprd_sipc *sipc = container_of(dev, struct sprd_sipc, dev);
++	struct p30_dfs *dfs = &sipc->dfs;
++	unsigned long flags;
++	int ret;
++
++	if (!mutex_trylock(&dfs->reader))
++		return -EBUSY;
++
++	spin_lock_irqsave(&dfs->lock, flags);
++	if (!dfs->online || dfs->stale) {
++		ret = dfs->stale ? -EIO : -ENOTCONN;
++		goto out;
++	}
++	if (!dfs->acknowledged) {
++		ret = __sipc_send(sipc, P30_DFS_CHANNEL, SMSG_TYPE_OPEN,
++				  SMSG_OPEN_MAGIC, 0);
++		if (ret)
++			goto out;
++		dfs->acknowledged = true;
++	}
++
++	reinit_completion(&dfs->done);
++	dfs->waiting = true;
++	ret = __sipc_send(sipc, P30_DFS_CHANNEL, P30_DFS_REQUEST, cmd, 0);
++	if (ret) {
++		dfs->waiting = false;
++		goto out;
++	}
++	spin_unlock_irqrestore(&dfs->lock, flags);
++
++	wait_for_completion_timeout(&dfs->done, msecs_to_jiffies(500));
++	spin_lock_irqsave(&dfs->lock, flags);
++	if (dfs->waiting) {
++		/* There is no sequence number. Never reuse a timed-out endpoint. */
++		dfs->waiting = false;
++		dfs->stale = true;
++		ret = -ETIMEDOUT;
++	} else {
++		ret = dfs->result;
++		if (!ret)
++			ret = sysfs_emit(buf, "%u\n", dfs->value);
++	}
++out:
++	spin_unlock_irqrestore(&dfs->lock, flags);
++	mutex_unlock(&dfs->reader);
++	return ret;
++}
++
++static ssize_t p30_ddr_freq_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return p30_dfs_read(dev, buf, P30_DFS_GET_FREQ);
++}
++static DEVICE_ATTR_ADMIN_RO(p30_ddr_freq);
++
++static ssize_t p30_ddr_enabled_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return p30_dfs_read(dev, buf, P30_DFS_GET_ENABLE);
++}
++static DEVICE_ATTR_ADMIN_RO(p30_ddr_enabled);
++
++static ssize_t p30_ddr_auto_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return p30_dfs_read(dev, buf, P30_DFS_GET_AUTO);
++}
++static DEVICE_ATTR_ADMIN_RO(p30_ddr_auto);
++
++static struct attribute *p30_ddr_attrs[] = {
++	&dev_attr_p30_ddr_freq.attr,
++	&dev_attr_p30_ddr_enabled.attr,
++	&dev_attr_p30_ddr_auto.attr,
++	NULL,
++};
++
++static const struct attribute_group p30_ddr_group = {
++	.attrs = p30_ddr_attrs,
++};
++
+ static void sipc_rx_callback(struct mbox_client *mbox_client, void *msg_data)
+ {
+ 	struct sprd_sipc *sipc =
+@@ -201,6 +332,11 @@ static void sipc_rx_callback(struct mbox_client *mbox_client, void *msg_data)
+ 		dev_info(&sipc->dev, "P30 SIPC rx ch=%u type=%u cmd=%04x known=%d\n",
+ 			 msg->channel, msg->type, msg->cmd, !!channel);
+ 
++	if (sipc->p30_pmsys && !channel && msg->channel == P30_DFS_CHANNEL) {
++		p30_dfs_rx(sipc, msg);
++		return;
++	}
++
+ 	if (msg->type == SMSG_TYPE_OPEN) {
+ 		dev_dbg(&sipc->dev, "remote side is opening channel %d\n", msg->channel);
+ 
+@@ -425,6 +561,9 @@ struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *
+ 	if (!sipc)
+ 		return ERR_PTR(-ENOMEM);
+ 
++	mutex_init(&sipc->dfs.reader);
++	spin_lock_init(&sipc->dfs.lock);
++	init_completion(&sipc->dfs.done);
+ 	spin_lock_init(&sipc->queue_lock);
+ 	xa_init(&sipc->channels);
+ 	INIT_LIST_HEAD(&sipc->queue);
+@@ -503,6 +642,11 @@ struct sprd_sipc *sprd_sipc_register(struct device *parent, struct device_node *
+ 	}
+ 
+ 	if (sipc->p30_pmsys) {
++		ret = sysfs_create_group(&dev->kobj, &p30_ddr_group);
++		if (ret)
++			dev_warn(dev, "DDR diagnostics unavailable: %d\n", ret);
++		else
++			sipc->dfs.published = true;
+ 		ret = device_create_file(dev, &dev_attr_p30_shub_open);
+ 		if (ret)
+ 			dev_warn(dev, "P30 SIPC diagnostic unavailable: %d\n", ret);
+@@ -519,8 +663,11 @@ EXPORT_SYMBOL_GPL(sprd_sipc_register);
+ 
+ void sprd_sipc_unregister(struct sprd_sipc *sipc)
+ {
+-	if (sipc->p30_pmsys)
++	if (sipc->p30_pmsys) {
++		if (sipc->dfs.published)
++			sysfs_remove_group(&sipc->dev.kobj, &p30_ddr_group);
+ 		device_remove_file(&sipc->dev, &dev_attr_p30_shub_open);
++	}
+ 	sipc_depopulate(sipc);
+ 	device_unregister(&sipc->dev);
+ }
+-- 
+2.56.0
